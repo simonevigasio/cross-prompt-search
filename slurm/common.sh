@@ -43,6 +43,7 @@ CONTAINER_CMD=(singularity exec --nv ${BIND_ARGS[@]+"${BIND_ARGS[@]}"} "$CONTAIN
 export HF_HOME=${HF_HOME:-$PROJECT_DIR/.cache/huggingface}
 export PYTHONNOUSERSITE=1          # ignore ~/.local; only container + venv packages
 export PYTHONUNBUFFERED=1          # live progress in the Slurm log
+export PYTHONIOENCODING=utf-8      # German prompts and SentencePiece tokens in the logs
 export OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK:-4}
 export TOKENIZERS_PARALLELISM=false
 export MPLBACKEND=Agg

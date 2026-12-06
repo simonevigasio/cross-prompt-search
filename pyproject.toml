@@ -7,7 +7,7 @@ name = "cross-prompt-search"
 version = "0.1.0"
 description = "Noise search for cross-prompt hidden-state collisions in random-weight ELF-B"
 requires-python = ">=3.10"
-dependencies = ["torch>=2.4", "transformers>=4.45,<5", "sentencepiece>=0.2", "einops>=0.7", "numpy", "matplotlib"]
+dependencies = ["torch>=2.4", "transformers>=4.45,<5", "huggingface-hub>=0.25,<1", "sentencepiece>=0.2", "einops>=0.7", "numpy", "matplotlib", "pyarrow"]
 
 [tool.setuptools.packages.find]
 include = ["cps*"]

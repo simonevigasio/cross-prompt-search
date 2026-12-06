@@ -110,3 +110,62 @@ scripts/report.py   summary.json -> figure + markdown table
 slurm/              AAU cluster: setup, array job, report job
 tests/              wrapper == official forward, code parametrization, search sanity checks
 ```
+
+---
+
+# Experiment 2: many prompts, four models, Levenberg–Marquardt
+
+The same question, at scale. It covers 20 prompts × 100 one-token swaps × 13 layers × 4 models.
+
+| model | weights | encoder | text projection |
+|---|---|---|---|
+| `deen` | **trained** ELF-B De-En checkpoint (EMA weights, step 880,600) | T5-small | bottleneck 128 |
+| `elfb-random` | random, seed 0 (the same network as `deen`, untrained) | T5-small | bottleneck 128 |
+| `bn767-random` | random, seed 0 | T5-base | bottleneck 767 (768 → 767 → 768) |
+| `direct-random` | random, seed 0 | T5-base | none (768 → 768) |
+
+`bn767-random` and `direct-random` differ by one dimension per generated row: 767
+adjustable code entries against 768 values to match, versus 768 against 768.
+
+All four models use n = 128 (the De-En `max_length`), the first conditional sampler step
+at t = 0, and the observation H^l = generated rows of block l.
+
+- **Prompts** (`cps/data.py`): 20 German source sentences from the WMT14 De-En validation
+  set, exactly as the De-En model receives them (T5 ids ending in `</s>`). Their lengths P
+  are spread evenly from 6 to 64, so J = 128 − P ranges from 122 down to 64.
+- **Swaps:** 100 per prompt, spread over up to 10 positions (never `</s>`). At each
+  position, half are the **nearest neighbours** of the original token in T5-small's
+  embedding (the hardest cases) and half are **random** tokens. Only ordinary tokens are
+  used: no special or sentinel tokens. Every model gets the same token ids.
+- **Search** (`cps/lm.py`, `cps/many.py`): per swap, 1 + 3 starts (v = u plus three
+  random starts). Each start gets a short Adam warm-up and then Levenberg–Marquardt
+  (matrix-free: conjugate gradient with forward- and reverse-mode Jacobian products).
+  Each problem stops early when it reaches the float32 floor, stops improving, or stalls.
+  The control q = p is included, as before.
+- **Local-minimum check** at the best start of each swap:
+  - *stationarity* s = ‖Jᵀr‖ / (σ_max(J)·‖r‖), which is 0 at a stationary point
+  - a 20-step Lanczos estimate of the full Hessian's smallest eigenvalue. A clearly
+    negative value proves the point is not a local minimum. A non-negative value means
+    no negative curvature was found, which supports a local minimum but doesn't prove it.
+
+## On AAU AI-LAB / AI Cloud
+
+```bash
+srun --mem=16G --cpus-per-task=4 --gres=gpu:1 --time=01:00:00 bash slurm/setup.sh   # again: new downloads
+
+# pilot first: one prompt of the trained model, to measure the time per job
+jid=$(MODELS=deen sbatch --parsable --array=0 slurm/run_many.sbatch)
+
+# everything: 4 models x 20 prompts = 80 jobs (each: all 13 layers of one prompt)
+jid=$(sbatch --parsable --array=0-79 slurm/run_many.sbatch)
+sbatch --dependency=afterany:$jid slurm/report_many.sh
+```
+
+Results go to `results/many/`:
+- `rows.csv`: one row per model × prompt × layer × swap
+- `summary.json`: per-layer aggregates, plus the list of missing results
+- `table.md`
+- `residual_by_layer.png`, `collisions_and_local_minima.png`, `nn_vs_random_swaps.png`
+
+Resubmitting computes only the missing (model, prompt, layer) results. If the GPU runs out
+of memory, lower `CHUNK` and `CHECK_CHUNK`.

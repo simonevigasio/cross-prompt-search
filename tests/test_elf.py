@@ -6,7 +6,7 @@ from cps.elf import NOISE_SCALE, load_observer
 MAX_LEN = 24
 
 
-@pytest.fixture(scope="module", params=["bottleneck", "direct"])
+@pytest.fixture(scope="module", params=["bottleneck", "direct", "bn767"])
 def obs(request):
     return load_observer(request.param, MAX_LEN, seed=0)
 
@@ -47,6 +47,9 @@ def test_variant_shapes(obs):
     name = type(obs.elf.text_proj).__name__
     if obs.d_e == 512:
         assert name == "BottleneckTextProj" and obs.elf.text_proj.proj1.out_features == 128
+    elif name == "BottleneckTextProj":                                   # bn767
+        assert tuple(obs.elf.text_proj.proj1.weight.shape) == (767, 768)
+        assert tuple(obs.elf.text_proj.proj2.weight.shape) == (768, 767)
     else:
         assert name == "Linear" and tuple(obs.elf.text_proj.weight.shape) == (768, 768)
     assert obs.depth == 12 and obs.elf.hidden_size == 768 and obs.n_prefix == 12
@@ -67,8 +70,24 @@ def test_code_parametrization(obs):
     C = obs.encode(ids)[None].repeat(2, 1, 1)
     v = torch.randn(2, MAX_LEN - C.shape[1], obs.d_e, generator=torch.Generator().manual_seed(2))
     k = NOISE_SCALE * v @ obs.code_matrix()
-    assert k.shape[-1] == (128 if obs.d_e == 512 else 768)
+    tp = obs.elf.text_proj
+    assert k.shape[-1] == (tp.proj1.out_features if hasattr(tp, "proj1") else 768)
     for l in [0, 1, 6, 12]:
         a, b = obs.hidden(C, v, l), obs.hidden_from_code(C, k, l)
         err = ((a - b).norm() / a.norm()).item()
         assert err < 1e-5, (l, err)
+
+
+def test_deen_checkpoint_loads():
+    """The De-En EMA weights load strictly into our ELF-B (skipped if not downloaded)."""
+    from cps.elf import load_model
+    try:
+        obs, info = load_model("deen")
+    except (FileNotFoundError, OSError) as e:
+        pytest.skip(f"De-En checkpoint not in the HF cache: {e}")
+    assert info["checkpoint"]["weights_key"] == "ema_params1" and obs.max_length == 128
+    rnd, _ = load_model("elfb-random")
+    assert not torch.equal(obs.elf.blocks[0].attn.qkv.weight, rnd.elf.blocks[0].attn.qkv.weight)
+    ids = obs.tokenizer("Ein kurzer Satz.", return_tensors="pt").input_ids[0]
+    H = obs.hidden(obs.encode(ids)[None], torch.randn(1, 128 - len(ids), 512), 12)
+    assert H.shape == (1, 128 - len(ids), 768) and torch.isfinite(H).all()

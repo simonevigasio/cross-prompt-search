@@ -44,9 +44,31 @@ T5_REVISIONS = {                     # pinned HF snapshots
     "google-t5/t5-small": "df1b051c49625cf57a3d0d8d3863ed4d13564fe4",
     "google-t5/t5-base": "a9723ea7f1b39c1eae772870f3b547bf6ef7e6c1",
 }
+# bottleneck_dim: width of BottleneckTextProj (512 -> r -> 768). For "direct" the module is
+# built with r = 128 (so the random draws of every later parameter are unchanged) and then
+# replaced by a single Linear 768 -> 768.
 VARIANTS = {
-    "bottleneck": dict(encoder="google-t5/t5-small", d_e=512, bottleneck=True),
-    "direct": dict(encoder="google-t5/t5-base", d_e=768, bottleneck=False),
+    "bottleneck": dict(encoder="google-t5/t5-small", d_e=512, bottleneck=True, bottleneck_dim=128),
+    "direct": dict(encoder="google-t5/t5-base", d_e=768, bottleneck=False, bottleneck_dim=128),
+    # T5-base with a bottleneck one dimension short of full: 768 -> 767 -> 768
+    "bn767": dict(encoder="google-t5/t5-base", d_e=768, bottleneck=True, bottleneck_dim=767),
+}
+
+# Trained ELF-B for WMT14 De-En (PyTorch release, pinned). Its config (train_de-en_ELF-B.yml):
+# ELF-B, T5-small, bottleneck 128, 4+4+4 prefix tokens, max_length 128, max_input_length 64,
+# latent_std 0.2, noise scale 2.0 -- exactly the "bottleneck" variant above with n = 128.
+# Sampling uses the EMA weights (generation.py loads ema_params1), so we do too.
+DEEN_CHECKPOINT = dict(repo="embedded-language-flows/ELF-B-de-en-torch",
+                       revision="93ce98315a2dec985cdefb8d8e62ab618e896ec4", filename="checkpoint_880600")
+DEEN_MAX_LENGTH = 128
+
+# Models of the many-prompt experiment (scripts/run_many.py). All use n = 128.
+MODELS = {
+    "deen": dict(variant="bottleneck", weights="deen", seed=0),           # trained De-En checkpoint
+    # The De-En architecture itself, random (identical network to "deen", untrained)
+    "elfb-random": dict(variant="bottleneck", weights=None, seed=0),
+    "bn767-random": dict(variant="bn767", weights=None, seed=0),          # T5-base, bottleneck 767
+    "direct-random": dict(variant="direct", weights=None, seed=0),        # T5-base, no bottleneck
 }
 
 
@@ -66,7 +88,7 @@ def build_elf(variant: str, max_length: int, seed: int, vocab_size: int = 32100)
     model_mod, layers = import_elf()
     torch.manual_seed(seed)
     elf = model_mod.ELF_B(
-        text_encoder_dim=spec["d_e"], max_length=max_length, bottleneck_dim=128,
+        text_encoder_dim=spec["d_e"], max_length=max_length, bottleneck_dim=spec["bottleneck_dim"],
         num_time_tokens=4, num_self_cond_cfg_tokens=4, num_model_mode_tokens=4,
         vocab_size=vocab_size,
     )
@@ -199,3 +221,32 @@ def load_observer(variant: str, max_length: int, seed: int, device="cpu") -> Obs
     tok, enc = load_t5(VARIANTS[variant]["encoder"], device)
     elf = build_elf(variant, max_length, seed, vocab_size=len(tok)).to(device)
     return Observer(elf=elf, encoder=enc, tokenizer=tok, max_length=max_length)
+
+
+def load_deen_weights(elf: nn.Module) -> dict:
+    """Load the EMA weights of the De-En checkpoint into ``elf`` (strict: every parameter
+    name and shape must match). Returns provenance information."""
+    from huggingface_hub import hf_hub_download
+
+    path = hf_hub_download(DEEN_CHECKPOINT["repo"], DEEN_CHECKPOINT["filename"],
+                           revision=DEEN_CHECKPOINT["revision"], local_files_only=True)
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    key = "ema_params1" if payload.get("ema_params1") is not None else "params"
+    device = elf.self_cond_proj.weight.device
+    elf.load_state_dict({k: v.to(device) for k, v in payload[key].items()}, strict=True)
+    info = {**DEEN_CHECKPOINT, "weights_key": key, "step": int(payload.get("step") or -1)}
+    del payload
+    return info
+
+
+def load_model(name: str, device="cpu", max_length: int = DEEN_MAX_LENGTH) -> tuple[Observer, dict]:
+    """A model of MODELS as an Observer, plus a provenance record."""
+    spec = MODELS[name]
+    obs = load_observer(spec["variant"], max_length, seed=spec["seed"], device=device)
+    info = {"model": name, **spec, "max_length": max_length, "encoder": VARIANTS[spec["variant"]]["encoder"]}
+    if spec["weights"] == "deen":
+        if max_length != DEEN_MAX_LENGTH:
+            raise ValueError("the De-En checkpoint was trained with max_length 128")
+        info["checkpoint"] = load_deen_weights(obs.elf)
+        obs.elf.eval().requires_grad_(False)
+    return obs, info
