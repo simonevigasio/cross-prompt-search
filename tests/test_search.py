@@ -25,7 +25,10 @@ def test_layer0_is_solvable_from_random_starts():
     image); random starts must find r ~ 0, a check of the optimizer and of the loss."""
     for variant in ["bottleneck", "direct"]:
         obs, C_p, C_qs, u = setup(variant)
-        cfg = SearchConfig(steps=300, lr=0.05, n_random_starts=2, log_every=1000)
+        # Same optimizer shape as the experiment (Adam, then L-BFGS). Adam alone moves each
+        # code coordinate by at most ~lr per step, which cannot cover the ~10-15 units
+        # between a random start's code and the solution in 300 small steps.
+        cfg = SearchConfig(steps=300, lr=0.1, n_random_starts=2, lbfgs_iters=50, log_every=1000)
         res = search(obs, C_p, u, C_qs, 0, cfg, obs64=double_observer(obs), verbose=False)
         # v = u start is exact up to float32 rounding (code k = sigma u G formed in float32)
         assert res.init_residual[0, 0] < 1e-5 * res.target_rms
