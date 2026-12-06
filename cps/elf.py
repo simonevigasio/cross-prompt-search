@@ -1,0 +1,201 @@
+"""Random-weight ELF-B and its generated-row hidden states H^l(theta, u).
+
+Two variants (both ELF-B: 12 blocks, width 768, 12 heads, 4 time + 4 self-cond-CFG +
+4 model-mode prefix tokens, as in train_de-en_ELF-B.yml):
+
+* ``bottleneck``: frozen pretrained T5-small encoder (d_e = 512) and the default
+  text projection 512 -> 128 -> 768 (``BottleneckTextProj``).
+* ``direct``:     frozen pretrained T5-base encoder (d_e = 768) and no bottleneck:
+  ``text_proj`` is replaced by one Linear 768 -> 768 (xavier-uniform weight, zero
+  bias, the same initializers ELF uses for every Dense).
+
+The ELF weights are random: drawn by ELF's own initializers (the state at step 0 of
+training) under an explicit seed. T5 is pretrained and frozen, as in ELF.
+
+Observation (first step of ELF's conditional ODE sampler, generation_utils.py and
+sampling_utils._forward_sample_self_cond, at t = 0):
+
+    z      = [C(p) ; sigma * u]       prompt rows restored to the clean C(p)
+    x_pred = [C(p) ; 0]               self-conditioning state at the first step
+    input  = concat([z, x_pred], -1), t = 0, self-cond CFG scale = 1, mode tokens off
+
+with C(p) = T5(p) / latent_std (latent_mean = 0, latent_std = 0.2) and sigma = 2.0.
+The sequence is [prompt (P rows) | generated (J rows)], n = P + J = max_length.
+
+H^l(theta, u) = generated rows (J x 768) of the output of block l, l = 1..12.
+H^0 = generated rows of the input of block 1 (output of ``text_proj``); it does not
+depend on the prompt and serves as a control.
+"""
+
+from dataclasses import dataclass
+import importlib
+from pathlib import Path
+import sys
+
+import torch
+from torch import nn
+
+ROOT = Path(__file__).resolve().parents[1]
+ELF_SOURCE = ROOT / ".deps/elf-pytorch/src"   # pytorch_elf @ b29d8833 (scripts/prepare_elf.sh)
+
+LATENT_MEAN, LATENT_STD = 0.0, 0.2   # train_de-en_ELF-B.yml
+NOISE_SCALE = 2.0                    # denoiser_noise_scale
+T5_REVISIONS = {                     # pinned HF snapshots
+    "google-t5/t5-small": "df1b051c49625cf57a3d0d8d3863ed4d13564fe4",
+    "google-t5/t5-base": "a9723ea7f1b39c1eae772870f3b547bf6ef7e6c1",
+}
+VARIANTS = {
+    "bottleneck": dict(encoder="google-t5/t5-small", d_e=512, bottleneck=True),
+    "direct": dict(encoder="google-t5/t5-base", d_e=768, bottleneck=False),
+}
+
+
+def import_elf():
+    if str(ELF_SOURCE) not in sys.path:
+        sys.path.insert(0, str(ELF_SOURCE))   # upstream uses absolute `modules.*` imports
+    model = importlib.import_module("modules.model")
+    layers = importlib.import_module("modules.layers")
+    if not hasattr(model.ELF, "forward"):
+        raise RuntimeError("ELF source must be the pytorch_elf branch")
+    return model, layers
+
+
+def build_elf(variant: str, max_length: int, seed: int, vocab_size: int = 32100) -> nn.Module:
+    """ELF-B with random weights. ``vocab_size`` only sizes the (unused) decoder head."""
+    spec = VARIANTS[variant]
+    model_mod, layers = import_elf()
+    torch.manual_seed(seed)
+    elf = model_mod.ELF_B(
+        text_encoder_dim=spec["d_e"], max_length=max_length, bottleneck_dim=128,
+        num_time_tokens=4, num_self_cond_cfg_tokens=4, num_model_mode_tokens=4,
+        vocab_size=vocab_size,
+    )
+    if not spec["bottleneck"]:
+        gen = torch.Generator().manual_seed(seed + 1)
+        direct = nn.Linear(spec["d_e"], elf.hidden_size, bias=True)
+        with torch.no_grad():   # xavier-uniform, as layers.DEFAULT_KERNEL_INIT, but seeded
+            bound = (6.0 / (spec["d_e"] + elf.hidden_size)) ** 0.5
+            direct.weight.uniform_(-bound, bound, generator=gen)
+            direct.bias.zero_()
+        elf.text_proj = direct
+    return elf.eval().requires_grad_(False)
+
+
+def load_t5(name: str, device="cpu"):
+    """Pinned snapshot from the local HF cache (scripts/prefetch.py downloads it)."""
+    from transformers import AutoTokenizer, T5EncoderModel
+
+    kw = dict(revision=T5_REVISIONS[name], local_files_only=True)
+    tok = AutoTokenizer.from_pretrained(name, **kw)
+    enc = T5EncoderModel.from_pretrained(name, use_safetensors=True, **kw).float().to(device)
+    return tok, enc.eval().requires_grad_(False)
+
+
+@dataclass
+class Observer:
+    """Computes H^l for a batch of (prompt codes, noise) pairs."""
+
+    elf: nn.Module
+    encoder: nn.Module
+    tokenizer: object
+    max_length: int
+
+    @property
+    def d_e(self) -> int:
+        return self.elf.text_encoder_dim
+
+    @property
+    def device(self) -> torch.device:
+        return self.elf.self_cond_proj.weight.device
+
+    @property
+    def depth(self) -> int:
+        return len(self.elf.blocks)
+
+    @property
+    def n_prefix(self) -> int:
+        return self.elf.num_time_tokens + self.elf.num_self_cond_cfg_tokens + self.elf.num_model_mode_tokens
+
+    @torch.no_grad()
+    def encode(self, ids: torch.Tensor) -> torch.Tensor:
+        """C(p) = (T5(p) - mean) / std, shape (P, d_e). T5 runs on the prompt alone, which
+        equals ELF's block-masked full-sequence encoding on the prompt rows."""
+        ids = ids.to(self.device)
+        h = self.encoder(input_ids=ids[None], attention_mask=torch.ones_like(ids[None])).last_hidden_state[0]
+        return (h - LATENT_MEAN) / LATENT_STD
+
+    def model_input(self, C: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        """[z, x_pred] for the first sampler step. C: (B, P, d_e), v: (B, J, d_e)."""
+        z = torch.cat([C, NOISE_SCALE * v], dim=1)
+        x_pred = torch.cat([C, torch.zeros_like(v)], dim=1)
+        return torch.cat([z, x_pred], dim=-1)
+
+    def hidden(self, C: torch.Tensor, v: torch.Tensor, layer: int) -> torch.Tensor:
+        """H^layer: generated rows of block ``layer``'s output, (B, J, 768).
+
+        Same computation as ELF.forward (modules/model.py) with decoder_step_active=None,
+        stopped after block ``layer`` (blocks after it cannot change it). Checked against
+        hooks on the official forward in tests/test_elf.py."""
+        x = self.model_input(C, v)
+        if x.shape[1] != self.max_length:
+            raise ValueError(f"P + J = {x.shape[1]} must equal max_length = {self.max_length}")
+        x = self.elf.text_proj(self.elf.self_cond_proj(x))
+        return self.from_lang_rows(x, C.shape[1], layer)
+
+    # ---- noise code: H^l depends on v only through k = sigma * v @ G ----------------
+    #
+    # Generated input row (sampling_utils: z = sigma v, x_pred = 0):
+    #   self_cond_proj -> sigma v W^Z + b_sc,  W^Z = self_cond_proj.weight[:, :d_e].T
+    #   bottleneck: text_proj = proj2(proj1(.)), proj1 linear (no bias), L = proj1.weight.T
+    #               -> proj2(k + proj1(b_sc)),   k = sigma v W^Z L   in R^128
+    #   direct:     text_proj affine, W_1 = text_proj.weight.T
+    #               -> k + text_proj(b_sc),     k = sigma v W^Z W_1 in R^768
+    # So min over v equals min over k in the row space image of G (all of R^768 when the
+    # direct G has full rank).
+
+    def code_matrix(self, dtype=None) -> torch.Tensor:
+        """G (d_e x d_k) with k = sigma * v @ G, computed in ``dtype`` (default: the weights').
+
+        Use float64 before inverting G: for the direct model cond(G) ~ 1e6, so the float32
+        rounding of the product W^Z W_1 (~1e-6 relative), amplified by G^-1, is O(1)."""
+        Wz = self.elf.self_cond_proj.weight[:, :self.d_e].T
+        tp = self.elf.text_proj
+        W1 = tp.proj1.weight.T if hasattr(tp, "proj1") else tp.weight.T
+        if dtype is not None:
+            Wz, W1 = Wz.to(dtype), W1.to(dtype)
+        return Wz @ W1
+
+    def gen_rows_from_code(self, k: torch.Tensor) -> torch.Tensor:
+        tp, b_sc = self.elf.text_proj, self.elf.self_cond_proj.bias
+        if hasattr(tp, "proj1"):
+            return tp.proj2(k + tp.proj1(b_sc))
+        return k + tp(b_sc)
+
+    def hidden_from_code(self, C: torch.Tensor, k: torch.Tensor, layer: int) -> torch.Tensor:
+        """H^layer with the generated rows given by their noise code k: (B, J, d_k)."""
+        if C.shape[1] + k.shape[1] != self.max_length:
+            raise ValueError("P + J must equal max_length")
+        prompt = self.elf.text_proj(self.elf.self_cond_proj(torch.cat([C, C], dim=-1)))
+        x = torch.cat([prompt.expand(k.shape[0], -1, -1), self.gen_rows_from_code(k)], dim=1)
+        return self.from_lang_rows(x, C.shape[1], layer)
+
+    def from_lang_rows(self, x: torch.Tensor, P: int, layer: int) -> torch.Tensor:
+        """Block-1 input language rows x (B, n, 768) -> generated rows after block ``layer``."""
+        elf, B = self.elf, x.shape[0]
+        if layer == 0:
+            return x[:, P:]
+        t = torch.zeros(B, dtype=x.dtype, device=x.device)
+        w = torch.ones(B, dtype=x.dtype, device=x.device)
+        mode = elf.mode_tokens.expand(B, -1, -1) * 0.0          # gated off while sampling
+        prefix = torch.cat(elf.build_context(t, w), dim=1)      # [C_t | C_w]
+        x = torch.cat([prefix, mode, x], dim=1)
+        for block in elf.blocks[:layer]:
+            x = block(x, rope_fn=elf.feat_rope, attention_mask=None, deterministic=True)
+        return x[:, self.n_prefix + P:]
+
+
+def load_observer(variant: str, max_length: int, seed: int, device="cpu") -> Observer:
+    """Weights are drawn on the CPU (seeded), then moved: identical on every device."""
+    tok, enc = load_t5(VARIANTS[variant]["encoder"], device)
+    elf = build_elf(variant, max_length, seed, vocab_size=len(tok)).to(device)
+    return Observer(elf=elf, encoder=enc, tokenizer=tok, max_length=max_length)
