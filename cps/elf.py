@@ -187,6 +187,22 @@ class Observer:
             Wz, W1 = Wz.to(dtype), W1.to(dtype)
         return Wz @ W1
 
+    def code_whitener(self, dtype=torch.float32):
+        """(M, M_inv) with k = w @ M and w = k @ M_inv, or None when the code already is the
+        row (direct).
+
+        With a bottleneck, the generated row is k @ P2 + const, P2 = proj2.weight.T (r x 768).
+        For P2 = A diag(s) B^T and M = diag(1/s) A^T, the row is w @ B^T + const, with
+        orthonormal B^T: the code-to-row map has condition 1, and min over w = min over k.
+        This matters when r is close to 768: a random 767 x 768 P2 has cond ~ 1e3, so J^T J
+        has cond ~ 1e6 already at layer 0, and Levenberg-Marquardt (lambda I damping,
+        truncated CG) barely moves along the weak directions. For r = 128, cond(P2) ~ 2."""
+        tp = self.elf.text_proj
+        if not hasattr(tp, "proj2"):
+            return None
+        A, s, _ = torch.linalg.svd(tp.proj2.weight.T.detach().double(), full_matrices=False)
+        return (torch.diag(1 / s) @ A.T).to(dtype), (A @ torch.diag(s)).to(dtype)
+
     def gen_rows_from_code(self, k: torch.Tensor) -> torch.Tensor:
         tp, b_sc = self.elf.text_proj, self.elf.self_cond_proj.bias
         if hasattr(tp, "proj1"):

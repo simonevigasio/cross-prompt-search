@@ -14,11 +14,15 @@ import matplotlib.pyplot as plt   # noqa: E402
 # Reference categorical palette (light mode), fixed per entity, never by rank.
 BLUE, ORANGE, AQUA, YELLOW = "#257de0", "#f47230", "#00b894", "#f2a600"
 INK, INK2, GRID = "#191919", "#666666", "#e6e6e6"
-MODEL_ORDER = ["deen", "elfb-random", "bn767-random", "direct-random"]
-MODEL_COLOR = {"deen": BLUE, "elfb-random": ORANGE, "bn767-random": AQUA, "direct-random": YELLOW}
+MODEL_ORDER = ["deen", "elfb-random", "bn767-random", "direct-random", "cola-dlm", "pixart-alpha", "plaid"]
+MODEL_COLOR = {"deen": BLUE, "elfb-random": ORANGE, "bn767-random": AQUA, "direct-random": YELLOW,
+               "cola-dlm": "#8f5bd8", "pixart-alpha": "#d94f8a", "plaid": "#6b7a8f"}
 TITLES = {"deen": "De-En checkpoint (trained)", "elfb-random": "ELF-B random (T5-small, bottleneck 128)",
           "bn767-random": "ELF-B random (T5-base, bottleneck 767)",
-          "direct-random": "ELF-B random (T5-base, no bottleneck)"}
+          "direct-random": "ELF-B random (T5-base, no bottleneck)",
+          "cola-dlm": "Cola DLM (trained; noise k = 16 per row, width 2048)",
+          "pixart-alpha": "PixArt-α XL-2 512 (trained; cross-attention, k = 16, width 1152)",
+          "plaid": "Plaid 1B (trained; prompt in context, k = 16, width 2048)"}
 
 
 def style(ax):
@@ -29,6 +33,11 @@ def style(ax):
     for sp in ("left", "bottom"):
         ax.spines[sp].set_color("#bbbbbb")
     ax.tick_params(colors=INK2)
+
+
+def layer_ticks(ax, layers):
+    top = max(layers)
+    ax.set_xticks(range(0, top + 1, max(1, round(top / 6))))
 
 
 def models_of(summary):
@@ -51,7 +60,7 @@ def fig_residual(summary, path):
         ax.plot(x, [r["control_median"] for r in L], color=ORANGE, lw=2, marker="D", ms=4,
                 label="control q = p, random starts (median)")
         ax.set_yscale("log")
-        ax.set_xticks(range(0, 13, 2))
+        layer_ticks(ax, x)
         ax.set_xlabel("layer l", color=INK2)
         n = max(r["n_prompts"] for r in L)
         ax.set_title(f"{TITLES.get(m, m)}\n{n} prompts x {L[-1]['n_swaps'] // max(n, 1)} swaps",
@@ -85,7 +94,7 @@ def fig_collisions(summary, path):
         ax.set_ylim(-3, 103)
         ax.set_ylabel("% of swaps", color=INK2)
         ax.set_xlabel("layer l", color=INK2)
-        ax.set_xticks(range(0, 13, 2))
+        layer_ticks(ax, [r["layer"] for m in ms for r in summary["models"][m]])
         style(ax)
     h, lab = a.get_legend_handles_labels()
     fig.legend(h, lab, loc="lower center", ncol=4, frameon=False, fontsize=9, labelcolor=INK)
@@ -105,7 +114,7 @@ def fig_kinds(summary, path):
         ax.plot(x, [r["random"]["median"] for r in L], color=AQUA, lw=2, marker="s", ms=4,
                 label="random swaps (median)")
         ax.set_yscale("log")
-        ax.set_xticks(range(0, 13, 2))
+        layer_ticks(ax, x)
         ax.set_xlabel("layer l", color=INK2)
         ax.set_title(TITLES.get(m, m), color=INK, fontsize=10, loc="left")
         style(ax)

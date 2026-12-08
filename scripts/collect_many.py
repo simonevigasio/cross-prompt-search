@@ -15,7 +15,23 @@ import json
 from pathlib import Path
 import statistics as st
 
+import sys
+
 import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+
+def model_layers(name, mdir, default):
+    """Layers expected for a model: 0..depth (cps/models.py), or 1..depth when its runs skip
+    layer 0 (scripts/run_models.py does by default); ``default`` (0..default-1) if unknown."""
+    try:
+        from cps.models import get
+        depth = get(name).depth
+    except Exception:
+        return list(range(default))
+    first = 0 if any(mdir.glob("p*/layer_00.pt")) else 1
+    return list(range(first, depth + 1))
 
 COLLISION = 1e-5
 NEG_CURV = -1e-6     # hess_min_rel below this: a descent direction exists (not a local min)
@@ -31,13 +47,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out", type=Path)
     ap.add_argument("--n-prompts", type=int, default=20)
-    ap.add_argument("--layers", type=int, default=13)
+    ap.add_argument("--layers", type=int, default=13, help="layers 0..N-1 of models not in cps/models.py")
     args = ap.parse_args()
 
-    rows, missing, meta = [], [], {}
+    rows, missing, meta, expected = [], [], {}, {}
     for mdir in sorted(d for d in args.out.iterdir() if d.is_dir()):
+        expected[mdir.name] = model_layers(mdir.name, mdir, args.layers)
         for pi in range(args.n_prompts):
-            for layer in range(args.layers):
+            for layer in expected[mdir.name]:
                 f = mdir / f"p{pi:02d}" / f"layer_{layer:02d}.pt"
                 if not f.exists():
                     missing.append(f"{mdir.name}/p{pi:02d}/layer_{layer:02d}")
@@ -72,7 +89,7 @@ def main():
     agg = {}
     for model in sorted({r["model"] for r in rows}):
         per_layer = []
-        for layer in range(args.layers):
+        for layer in expected[model]:
             R = [r for r in rows if r["model"] == model and r["layer"] == layer]
             if not R:
                 continue

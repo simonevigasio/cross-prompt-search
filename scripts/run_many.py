@@ -44,15 +44,17 @@ def main():
     ap.add_argument("--prompt-seed", type=int, default=0)
     ap.add_argument("--n-swaps", type=int, default=100)
     ap.add_argument("--n-positions", type=int, default=10)
+    ap.add_argument("--swaps", nargs="+", type=int, default=None,
+                    help="keep only these indices of the n_swaps swaps (same swaps as a full run; small CPU runs)")
     ap.add_argument("--swap-seed", type=int, default=0)
     ap.add_argument("--noise-seed", type=int, default=7, help="u of prompt i is drawn with seed noise_seed*1000 + i")
     ap.add_argument("--device", default="auto")
     ap.add_argument("--save-noise", action="store_true", help="also store the best noise v per swap (~25 MB/layer)")
-    for f in dataclasses.fields(ManyConfig):
-        if f.name != "lm":
+    for f in [*(f for f in dataclasses.fields(ManyConfig) if f.name != "lm"), *dataclasses.fields(LMConfig)]:
+        if isinstance(f.default, bool):     # --whiten / --no-whiten (type=bool would parse "False" as True)
+            ap.add_argument("--" + f.name.replace("_", "-"), action=argparse.BooleanOptionalAction, default=f.default)
+        else:
             ap.add_argument("--" + f.name.replace("_", "-"), type=type(f.default), default=f.default)
-    for f in dataclasses.fields(LMConfig):
-        ap.add_argument("--" + f.name.replace("_", "-"), type=type(f.default), default=f.default)
     args = ap.parse_args()
     lm = LMConfig(**{f.name: getattr(args, f.name) for f in dataclasses.fields(LMConfig)})
     cfg = ManyConfig(**{f.name: getattr(args, f.name) for f in dataclasses.fields(ManyConfig) if f.name != "lm"},
@@ -81,6 +83,8 @@ def main():
             print(f"== {args.model} p{pi:02d}: done", flush=True)
             continue
         swaps = make_swaps(pr.ids, emb, args.n_swaps, args.n_positions, seed=args.swap_seed * 1000 + pi)
+        if args.swaps is not None:
+            swaps = [swaps[i] for i in args.swaps]
         qs = [apply_swap(pr.ids, s) for s in swaps] + [pr.ids]          # last: control q = p
         P = len(pr.ids)
         J = obs.max_length - P

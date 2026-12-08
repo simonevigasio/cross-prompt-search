@@ -7,7 +7,10 @@ control q = p as the last one), minimize
 
 over the noise code k = sigma v G (cps/elf.py; same minimum as over v) with
 Levenberg-Marquardt (cps/lm.py) from 1 + n_random_starts starts (start 0: v = u, then
-seeded N(0, I) draws mapped to codes). The (q, start) problems are solved in chunks of
+seeded N(0, I) draws mapped to codes). With `whiten` (default) LM works in the whitened
+code w, k = w M (Observer.code_whitener: the code-to-row map becomes orthonormal; without
+it, a 767-wide bottleneck leaves J^T J with cond ~ 1e6 and LM stalls even at layer 0).
+The Adam warm-up runs on the random starts only, unless `warmup_from_u`. The (q, start) problems are solved in chunks of
 `chunk` (GPU memory); problems are independent, so chunking does not change results.
 
 Per q we keep the best start (for the control: the best *random* start, since v = u
@@ -32,6 +35,8 @@ class ManyConfig:
     start_seed: int = 1000
     chunk: int = 32               # (q, start) problems per LM batch
     check_chunk: int = 16         # problems per local-minimum-check batch (double backward)
+    whiten: bool = True           # search over the whitened code w (k = w M), see above
+    warmup_from_u: bool = False   # also Adam-warm-up the start v = u (moves it off a solution)
     lm: LMConfig = field(default_factory=LMConfig)
 
 
@@ -49,12 +54,20 @@ def search_layer(obs, obs64, C_p, u, C_qs, layer, cfg: ManyConfig, log=print) ->
         target = obs.hidden(C_p[None], u[None], layer)
         G = obs.code_matrix().detach()
         G64 = obs.code_matrix(torch.float64).detach()
+    wh = obs.code_whitener() if cfg.whiten else None
+    if wh is None:
+        to_k = lambda X: X                                                # noqa: E731
+    else:
+        M, M_inv = (m.to(dev) for m in wh)
+        to_k = lambda X: X @ M                                            # noqa: E731
     D = target[0].numel()
     rms = (target.norm() / math.sqrt(D)).item()
 
     gen = torch.Generator().manual_seed(cfg.start_seed)
     V0 = torch.cat([u[None].cpu(), torch.randn(cfg.n_random_starts, *u.shape, generator=gen)]).to(dev)
-    X0 = (NOISE_SCALE * V0 @ G).repeat(Q, 1, 1)                         # (Q*S, J, d_k), q-major
+    sigma = getattr(obs, "noise_scale", NOISE_SCALE)                   # ELF: 2; Cola: 1
+    K0 = sigma * V0 @ G
+    X0 = (K0 if wh is None else K0 @ M_inv).repeat(Q, 1, 1)             # (Q*S, J, d_k), q-major
     qidx = torch.arange(Q, device=dev).repeat_interleave(S)
 
     X = torch.empty_like(X0)
@@ -67,11 +80,12 @@ def search_layer(obs, obs64, C_p, u, C_qs, layer, cfg: ManyConfig, log=print) ->
         Cc = C_qs[qidx[pid]]
 
         def F_of(idx, Cc=Cc):
-            return lambda Xs: obs.hidden_from_code(Cc[idx], Xs, layer) - target
+            return lambda Xs: obs.hidden_from_code(Cc[idx], to_k(Xs), layer) - target
 
         with torch.no_grad():
-            r_init[pid] = residual(obs.hidden_from_code(Cc, X0[pid], layer), target)
-        Xc, info = lm_solve(F_of, X0[pid], D, rms, cfg.lm)
+            r_init[pid] = residual(obs.hidden_from_code(Cc, to_k(X0[pid]), layer), target)
+        warm = None if cfg.warmup_from_u else (pid % S != 0)               # start 0 is v = u
+        Xc, info = lm_solve(F_of, X0[pid], D, rms, cfg.lm, warm=warm)
         X[pid], r_final[pid], iters[pid] = Xc, info["r_final"], info["iters"]
         for j, k in enumerate(pid.tolist()):
             reasons[k] = info["reason"][j]
@@ -83,8 +97,9 @@ def search_layer(obs, obs64, C_p, u, C_qs, layer, cfg: ManyConfig, log=print) ->
     sel = rq.argmin(1)
     sel[-1] = rq[-1, 1:].argmin() + 1                                    # control: random starts only
     flat = torch.arange(Q, device=dev) * S + sel
-    bx = X[flat]
-    bv = bx.double() @ torch.linalg.pinv(NOISE_SCALE * G64)              # min-norm noise per q
+    bx = X[flat]                                                         # search coordinates
+    bk = to_k(bx)                                                        # code k
+    bv = bk.double() @ torch.linalg.pinv(sigma * G64)              # min-norm noise per q
 
     verified = torch.empty(Q, device=dev)
     verified64 = torch.empty(Q, device=dev, dtype=torch.float64)
@@ -98,7 +113,7 @@ def search_layer(obs, obs64, C_p, u, C_qs, layer, cfg: ManyConfig, log=print) ->
     checks = {}
     for c in _chunks(Q, cfg.check_chunk):
         c = c.to(dev)
-        F = (lambda Cc: (lambda Xs: obs.hidden_from_code(Cc, Xs, layer) - target))(C_qs[c])
+        F = (lambda Cc: (lambda Xs: obs.hidden_from_code(Cc, to_k(Xs), layer) - target))(C_qs[c])
         out = local_min_check(F, bx[c], cfg.lm, seed=cfg.start_seed + int(c[0]))
         for k, v in out.items():
             checks.setdefault(k, []).append(v)

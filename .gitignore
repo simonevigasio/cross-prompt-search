@@ -1,5 +1,6 @@
 .venv/
 .venv-aau/
+.venv-cola/
 .deps/
 .cache/
 __pycache__/

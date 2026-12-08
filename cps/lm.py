@@ -139,12 +139,21 @@ def adam_warmup(F, X, D, steps, lr):
     return Xp.detach()
 
 
-def lm_solve(F_of, X0, D, rms, cfg: LMConfig):
+def lm_solve(F_of, X0, D, rms, cfg: LMConfig, warm=None):
     """F_of(idx) -> residual function of the problems idx (LongTensor). X0: (B, ...) starts.
+    warm: optional (B,) bool mask of the problems that get the Adam warm-up (default: all).
+    Adam's step is ~lr per coordinate whatever the gradient's size, so it moves a start that
+    is already at (or next to) a solution away from it.
     Returns the final X (best point: LM only accepts decreases) and per-problem info."""
     dev, B = X0.device, X0.shape[0]
     all_idx = torch.arange(B, device=dev)
-    X = adam_warmup(F_of(all_idx), X0, D, cfg.adam_steps, cfg.adam_lr)
+    if warm is None:
+        X = adam_warmup(F_of(all_idx), X0, D, cfg.adam_steps, cfg.adam_lr)
+    else:
+        X = X0.clone()
+        widx = warm.nonzero().squeeze(1)
+        if widx.numel():
+            X[widx] = adam_warmup(F_of(widx), X0[widx], D, cfg.adam_steps, cfg.adam_lr)
 
     lam = torch.zeros(B, device=dev, dtype=X.dtype)
     lam0 = torch.zeros_like(lam)

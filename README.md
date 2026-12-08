@@ -169,3 +169,109 @@ Results go to `results/many/`:
 
 Resubmitting computes only the missing (model, prompt, layer) results. If the GPU runs out
 of memory, lower `CHUNK` and `CHECK_CHUNK`.
+
+## Search v2: whitened code (rerun of `bn767-random` and `direct-random`)
+
+The first run of `bn767-random` did not converge: its control q = p stayed at r/RMS ≈ 4e-4 to
+5e-3, the same level as the swaps, even at layer 0 where the problem is linear. Every problem stopped at
+`max_iters`. The cause is the code-to-row map `proj2`: a random 767 × 768 matrix with cond ≈ 1e3
+(128 × 768 for `elfb-random`: cond ≈ 2), so JᵀJ has cond ≈ 1e6, and Levenberg–Marquardt with
+λI damping and truncated CG barely moves along the weak directions. Also, the Adam
+warm-up moved the start v = u off its exact solution.
+
+Since v2 (now the default), LM searches over the whitened code w, with k = w·M
+(`Observer.code_whitener`), and only the random starts get the Adam warm-up. `--no-whiten
+--warmup-from-u` restores the first run's search. On p00 with the whitened code, the control
+reaches the float32 floor from random starts at layers 0 and 1, and the swaps at layer 1
+converge to the same r/RMS ≈ 2.5e-4 from all 4 starts.
+
+Run it in its own output folder (finished layers are skipped, so `results/many` would be
+left as it is). **Do not sync new code into a folder whose array tasks are still pending:**
+a task loads the code when it starts.
+
+```bash
+OUT=results/many-v2 MODELS=bn767-random sbatch --array=0-19 slurm/run_many.sbatch
+OUT=results/many-v2 MODELS=direct-random sbatch --array=0-19 slurm/run_many.sbatch
+OUT=results/many-v2 bash slurm/report_many.sh        # or: python scripts/peek_many.py results/many-v2 bn767-random
+```
+
+# Experiment 3: five models (Cola DLM, PixArt-α, Plaid, ELF bn767 and direct)
+
+The same search (whitened Levenberg–Marquardt, `cps/many.py`) on models whose noise enters
+each generated row through a k-dimensional map with k < d. All four run behind one interface
+(`cps/models.py`) and one driver (`scripts/run_models.py`). `direct-random` (k = d) is the
+positive control: by Proposition 1.3 of the injectivity note every observation of p is also one
+of q, so its swaps should collide wherever the search converges. Each observer reproduces the
+model's own first sampler step, and a test checks it against the upstream code.
+
+| model | weights | noise k / width d | how the prompt enters | test |
+|---|---|---|---|---|
+| `bn767-random` | ELF-B random, T5-base, bottleneck 767 | 767 / 768 | in context | `tests/test_elf.py` |
+| `direct-random` | ELF-B random, T5-base, no bottleneck | 768 / 768 (k = d: collisions expected) | in context | `tests/test_elf.py` |
+| `cola-dlm` | [Cola DLM](https://huggingface.co/ByteDance-Seed/Cola-DLM), trained | 16 / 2048 | in context (block-causal, cached prefix); **QK-LayerNorm** | `tests/test_cola.py` |
+| `pixart-alpha` | [PixArt-XL-2-512x512](https://huggingface.co/PixArt-alpha/PixArt-XL-2-512x512), trained | 16 / 1152 | **cross-attention** only (T5-XXL states) | `tests/test_pixart.py` |
+| `plaid` | [Plaid 1B](https://github.com/igul222/plaid), trained | 16 / 2048 | in context, **not upstream's sampler** (below) | `tests/test_plaid.py` |
+
+Observations, all at the first sampler step, with the conditional branch where there is CFG:
+
+- **Cola DLM** (`cps/cola.py`): the prompt's VAE latents (P × 16, with P a multiple of the
+  block size 16) pass through the DiT at t = 0, and their keys and values are cached. The first
+  generated block is noise (16 × 16) at t = 1000. H^l holds that block's rows after DiT block l.
+- **PixArt-α** (`cps/pixart.py`): the latent is noise of size 4 × 64 × 64, cut into 2 × 2
+  patches, so J = 1024 rows of 16 numbers each. The timestep is t = 999 (DPM-Solver, 20 steps).
+  The prompt enters as T5-XXL states (with `</s>`, no padding) through cross-attention.
+  adaLN-single depends only on t. H^l holds the image tokens after block l. This is case (b)
+  of the injectivity note: cross-attention, no QK-norm, no prompt-dependent adaLN.
+- **Plaid** (`cps/plaid.py`, a pure-PyTorch rewrite whose parameter names match upstream):
+  upstream conditions on a prompt only through a guidance gradient, so its first-step hidden
+  states do not depend on the prompt. Here the prompt is put **in context** instead: prompt
+  rows are α·E[p] (the forward-process mean) at γ₁, and generated rows are noise. The total
+  sequence is 256 rows, attention is bidirectional, and the blocks run in float32, whereas
+  upstream uses bf16.
+- **bn767-random**, **direct-random**: as in experiment 2.
+
+Default size: **5 prompts × 10 swaps** (5 positions × (1 nearest neighbour + 1 random)) + the
+control q = p, 1 + 3 starts, every layer (ELF 12, Cola 24, PixArt 28, Plaid 24).
+
+## Through GitHub, on AAU AI-LAB / AI Cloud
+
+```bash
+# locally: commit and push;  on the front-end node (has internet):
+git clone https://github.com/simonevigasio/cross-prompt-search.git && cd cross-prompt-search
+#   (or, in an existing clone:  git pull)
+bash slurm/setup.sh          # venv, packages, pinned code in .deps/, ~36 GB of weights, tests
+#   MODELS_PREFETCH="cola-dlm plaid" bash slurm/setup.sh   to fetch only some models
+
+jid=$(sbatch --parsable --array=0-24 slurm/run_models.sbatch)    # 5 models x 5 prompts
+sbatch --dependency=afterany:$jid slurm/report_models.sh
+squeue --me;  tail -f logs/models_<jobid>_<task>.out
+```
+
+Tasks 0–4 run `bn767-random`, 5–9 `direct-random`, 10–14 `cola-dlm`, 15–19 `pixart-alpha` and
+20–24 `plaid`. Each
+task runs every layer of one prompt. To run one model only, use for example
+`MODELS=pixart-alpha sbatch --array=0-4 slurm/run_models.sbatch`. To change the size, set
+`N_PROMPTS`, `N_SWAPS`, `N_POSITIONS`, `LAYERS` or `STARTS`.
+
+Results go to `results/models/`: `rows.csv`, `summary.json`, `table.md` and the figures.
+`python scripts/peek_many.py results/models <model> --n-prompts 5 --layers 29` gives a quick
+look at one model while the jobs run.
+
+Pinned versions:
+- Cola DLM code 7d1daee, weights c1eafdd;
+- PixArt-α snapshot 50f7021;
+- Plaid code e7d5cf8, weights from release v1.0.0.
+
+`scripts/prefetch_models.py` lists all of them.
+
+## Cola DLM, CPU-sized (local)
+
+```bash
+python -m venv --system-site-packages .venv-cola
+.venv-cola/bin/pip install "rotary-embedding-torch>=0.8.6" "diffusers==0.31.0" mup pytest
+.venv-cola/bin/python scripts/prefetch_models.py --models cola-dlm
+.venv-cola/bin/python -m pytest -q tests/test_cola.py tests/test_pixart.py tests/test_plaid.py
+PY=.venv-cola/bin/python RUNNER=scripts/run_models.py MODEL=cola-dlm PROMPTS="0 1 2" \
+  bash scripts/run_many_cpu.sh
+.venv/bin/python scripts/peek_many.py results/many-cpu cola-dlm --n-prompts 3
+```

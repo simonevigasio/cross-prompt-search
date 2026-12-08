@@ -10,7 +10,10 @@
 # 2. pip install the remaining packages
 # 3. official ELF PyTorch code at the pinned commit -> .deps/elf-pytorch
 # 4. pinned T5-small + T5-base, the ELF-B De-En checkpoint, WMT14 De-En validation -> $HF_HOME
-# 5. unit tests (CPU) + GPU check
+# 5. multi-model experiment (scripts/run_models.py): Cola DLM and Plaid code (pinned, .deps/),
+#    Cola DLM (~9.3 GB) and PixArt-α (~21.5 GB) -> $HF_HOME, Plaid 1B (~4.7 GB) -> .cache/plaid.
+#    Skip with MODELS_PREFETCH=0; or choose: MODELS_PREFETCH="cola-dlm plaid"
+# 6. unit tests (CPU) + GPU check
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 echo "container: $CONTAINER"
@@ -24,11 +27,18 @@ fi
 # Do NOT reinstall torch: the container's build matches the cluster's CUDA driver.
 in_container python -m pip install "transformers>=4.45,<5" "huggingface-hub>=0.25,<1" \
   "sentencepiece>=0.2" "einops>=0.7" numpy matplotlib pyarrow pytest
+# multi-model experiment: Cola DLM (rotary), PixArt-α (diffusers), Plaid's upstream test (mup)
+in_container python -m pip install "rotary-embedding-torch>=0.8.6" "diffusers==0.31.0" mup
 
 if [ ! -d .deps/elf-pytorch ]; then
   in_container python scripts/prepare_elf.py || python3 scripts/prepare_elf.py
 fi
 in_container python scripts/prefetch.py
+case "${MODELS_PREFETCH:-all}" in
+  0) ;;
+  all) in_container python scripts/prefetch_models.py ;;
+  *) in_container python scripts/prefetch_models.py --models $MODELS_PREFETCH ;;
+esac
 
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1   # tests must work offline, like the jobs
 in_container python -m pytest -q

@@ -69,3 +69,47 @@ def test_local_min_check_on_toys():
     # F = x^2 - 1 at x = 0: stationary but a local maximum of f = (x^2 - 1)^2 / 2
     out = local_min_check(lambda X: X ** 2 - 1, torch.zeros(1, 3, dtype=torch.float64), cfg)
     assert out["stationarity"].item() < 1e-6 and out["hess_min_rel"].item() < 0
+
+
+@pytest.fixture(scope="module")
+def bn767():
+    obs = load_observer("bn767", MAX_LEN, seed=0)
+    p, qs, _ = make_prompts(obs.tokenizer, "A cat sat on the mat.", [(1, "▁dog")])
+    return obs, p, qs
+
+
+def test_code_whitener(bn767):
+    """k = w M: the code-to-row map w -> w M P2 has orthonormal rows, and H is unchanged."""
+    obs, p, _ = bn767
+    M, M_inv = obs.code_whitener(torch.float64)
+    P2 = obs.elf.text_proj.proj2.weight.T.double()
+    assert torch.linalg.svdvals(P2).max() / torch.linalg.svdvals(P2).min() > 100   # the reason for whitening
+    R = M @ P2
+    assert torch.allclose(R @ R.T, torch.eye(R.shape[0], dtype=torch.float64), atol=1e-8)
+    assert torch.allclose(M_inv @ M, torch.eye(M.shape[0], dtype=torch.float64), atol=1e-8)
+    C = obs.encode(p)[None]
+    k = NOISE_SCALE * torch.randn(1, MAX_LEN - C.shape[1], obs.d_e, generator=torch.Generator().manual_seed(1)) \
+        @ obs.code_matrix()
+    w = k @ M_inv.float()
+    a, b = obs.hidden_from_code(C, k, 2), obs.hidden_from_code(C, w @ M.float(), 2)
+    assert ((a - b).norm() / a.norm()).item() < 1e-5
+    assert load_observer("direct", MAX_LEN, seed=0).code_whitener() is None
+
+
+@pytest.mark.parametrize("layer", [0, 1])
+def test_search_layer_bn767_whitened(bn767, layer):
+    """bn767 (cond(P2) ~ 1e3): with the whitened code the control q = p reaches the float32
+    floor from random starts, and at layer 0 (prompt-independent) the swap's start v = u stays
+    at its exact solution (no Adam warm-up on it)."""
+    from cps.many import ManyConfig, search_layer
+    from cps.search import double_observer
+    obs, p, qs = bn767
+    C_p = obs.encode(p)
+    C_qs = torch.stack([obs.encode(qs[0]), C_p])                        # one swap + the control
+    u = torch.randn(MAX_LEN - len(p), obs.d_e, generator=torch.Generator().manual_seed(3))
+    res = search_layer(obs, double_observer(obs), C_p, u, C_qs, layer,
+                       ManyConfig(n_random_starts=2, chunk=8, check_chunk=8), log=lambda s: None)
+    rel = res["r_final"] / res["target_rms"]
+    assert rel[-1, 1:].max() < 1e-5, rel                               # control, random starts
+    if layer == 0:
+        assert rel[0, 0] < 1e-5, rel                                    # swap, start v = u
