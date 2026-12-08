@@ -16,6 +16,7 @@ Models:
   cola-dlm       Cola DLM (trained; cps/cola.py)                         prompt in context, QK-norm
   pixart-alpha   PixArt-α XL-2 512 (trained; cps/pixart.py)              cross-attention
   plaid          Plaid 1B (trained; cps/plaid.py)                        prompt in context (not upstream's sampler)
+  langflow       LangFlow LM1B (trained; cps/langflow.py)                prompt in context (unconditional model); k = d
 """
 
 from dataclasses import dataclass
@@ -141,6 +142,26 @@ def _plaid_swaps(obs, ids, n_swaps, n_positions, seed):
     return make_swaps(ids, obs.E.cpu(), ordinary, n_swaps, n_positions, seed=seed)
 
 
+# ---- LangFlow (cps/langflow.py) ------------------------------------------------------------
+
+def _langflow_load(n_layers, device):
+    from cps.langflow import load_langflow
+    return load_langflow(n_layers, device=device)
+
+
+def _langflow_prompts(obs, n):
+    from cps.langflow import PROMPTS
+    return [(t, obs.tokenize(t)) for t in PROMPTS[:n]]
+
+
+def _langflow_swaps(obs, ids, n_swaps, n_positions, seed):
+    from cps.swaps import make_swaps
+    emb = obs.embedding().detach().cpu()
+    vocab = obs.tokenizer.get_vocab()                            # skip [PAD], [unused*], [CLS], ...
+    ordinary = torch.tensor(sorted(i for t, i in vocab.items() if not t.startswith("[") and i < emb.shape[0]))
+    return make_swaps(ids, emb, ordinary, n_swaps, n_positions, seed=seed)
+
+
 BACKENDS = {
     **{n: _elf(n) for n in ("bn767-random", "direct-random", "elfb-random", "deen")},
     "cola-dlm": Backend("cola-dlm", 24, _cola_load, _cola_prompts, _cola_swaps,
@@ -149,6 +170,8 @@ BACKENDS = {
                             lambda obs, i: obs.tokenizer.convert_ids_to_tokens(int(i)), chunk=4, check_chunk=2),
     "plaid": Backend("plaid", 24, _plaid_load, _plaid_prompts, _plaid_swaps,
                      lambda obs, i: obs.tokenizer.id_to_token(int(i)), chunk=8, check_chunk=4),
+    "langflow": Backend("langflow", 12, _langflow_load, _langflow_prompts, _langflow_swaps,
+                        lambda obs, i: obs.tokenizer.convert_ids_to_tokens(int(i))),
 }
 
 

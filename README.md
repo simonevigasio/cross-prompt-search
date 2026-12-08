@@ -195,13 +195,17 @@ OUT=results/many-v2 MODELS=direct-random sbatch --array=0-19 slurm/run_many.sbat
 OUT=results/many-v2 bash slurm/report_many.sh        # or: python scripts/peek_many.py results/many-v2 bn767-random
 ```
 
-# Experiment 3: five models (Cola DLM, PixArt-α, Plaid, ELF bn767 and direct)
+# Experiment 3: more models (ELF bn767 and direct, Cola DLM; LangFlow, PixArt-α and Plaid prepared)
 
 The same search (whitened Levenberg–Marquardt, `cps/many.py`) on models whose noise enters
 each generated row through a k-dimensional map with k < d. All four run behind one interface
-(`cps/models.py`) and one driver (`scripts/run_models.py`). `direct-random` (k = d) is the
-positive control: by Proposition 1.3 of the injectivity note every observation of p is also one
-of q, so its swaps should collide wherever the search converges. Each observer reproduces the
+(`cps/models.py`) and one driver (`scripts/run_models.py`). `direct-random` and `langflow`
+(k = d) are positive controls, one with random weights and one trained. By Proposition 1.3 of the
+injectivity note, every observation of p is also an observation of q, so their swaps should
+collide wherever the search converges. LangFlow, PixArt-α and Plaid are prepared but not in the
+default run. PixArt-α and Plaid need much more memory and much larger downloads. LangFlow does
+not converge yet: on CPU, at layer 1, the control q = p stops at r/RMS ≈ 1e-3 after 80 LM
+iterations, although it reaches the float32 floor at layer 0. Each observer reproduces the
 model's own first sampler step, and a test checks it against the upstream code.
 
 | model | weights | noise k / width d | how the prompt enters | test |
@@ -209,8 +213,9 @@ model's own first sampler step, and a test checks it against the upstream code.
 | `bn767-random` | ELF-B random, T5-base, bottleneck 767 | 767 / 768 | in context | `tests/test_elf.py` |
 | `direct-random` | ELF-B random, T5-base, no bottleneck | 768 / 768 (k = d: collisions expected) | in context | `tests/test_elf.py` |
 | `cola-dlm` | [Cola DLM](https://huggingface.co/ByteDance-Seed/Cola-DLM), trained | 16 / 2048 | in context (block-causal, cached prefix); **QK-LayerNorm** | `tests/test_cola.py` |
-| `pixart-alpha` | [PixArt-XL-2-512x512](https://huggingface.co/PixArt-alpha/PixArt-XL-2-512x512), trained | 16 / 1152 | **cross-attention** only (T5-XXL states) | `tests/test_pixart.py` |
-| `plaid` | [Plaid 1B](https://github.com/igul222/plaid), trained | 16 / 2048 | in context, **not upstream's sampler** (below) | `tests/test_plaid.py` |
+| `pixart-alpha` (optional) | [PixArt-XL-2-512x512](https://huggingface.co/PixArt-alpha/PixArt-XL-2-512x512), trained | 16 / 1152 | **cross-attention** only (T5-XXL states) | `tests/test_pixart.py` |
+| `langflow` (optional) | [LangFlow LM1B](https://huggingface.co/Continuous-Rivals-Discrete/langflow-lm1b), trained | 768 / 768 (k = d: collisions expected) | in context, **unconditional model** (below) | `tests/test_langflow.py` |
+| `plaid` (optional) | [Plaid 1B](https://github.com/igul222/plaid), trained | 16 / 2048 | in context, **not upstream's sampler** (below) | `tests/test_plaid.py` |
 
 Observations, all at the first sampler step, with the conditional branch where there is CFG:
 
@@ -228,10 +233,16 @@ Observations, all at the first sampler step, with the conditional branch where t
   rows are α·E[p] (the forward-process mean) at γ₁, and generated rows are noise. The total
   sequence is 256 rows, attention is bidirectional, and the blocks run in float32, whereas
   upstream uses bf16.
+- **LangFlow** (`cps/langflow.py`, calls the official modules through `trust_remote_code` at
+  the pinned revision): the model is unconditional and its sampler takes no prompt. The prompt
+  is put in context with the same rule as Plaid: prompt rows are α·E[p] at the first-step
+  γ₁ ≈ 14.7, so α ≈ 6e-4, and generated rows are noise, over 128 positions. Each row enters as
+  z·(I + W_a)ᵀ through `self_cond_proj`. This map has condition number about 8e4, which the
+  whitened search handles.
 - **bn767-random**, **direct-random**: as in experiment 2.
 
 Default size: **5 prompts × 10 swaps** (5 positions × (1 nearest neighbour + 1 random)) + the
-control q = p, 1 + 3 starts, every layer (ELF 12, Cola 24, PixArt 28, Plaid 24).
+control q = p, 1 + 3 starts, every layer (ELF 12, Cola 24, LangFlow 12; PixArt 28, Plaid 24).
 
 ## Through GitHub, on AAU AI-LAB / AI Cloud
 
@@ -239,16 +250,16 @@ control q = p, 1 + 3 starts, every layer (ELF 12, Cola 24, PixArt 28, Plaid 24).
 # locally: commit and push;  on the front-end node (has internet):
 git clone https://github.com/simonevigasio/cross-prompt-search.git && cd cross-prompt-search
 #   (or, in an existing clone:  git pull)
-bash slurm/setup.sh          # venv, packages, pinned code in .deps/, ~36 GB of weights, tests
-#   MODELS_PREFETCH="cola-dlm plaid" bash slurm/setup.sh   to fetch only some models
+bash slurm/setup.sh          # venv, packages, pinned code in .deps/, ~10 GB of weights, tests
+#   MODELS_PREFETCH="cola-dlm langflow pixart-alpha plaid" bash slurm/setup.sh   adds the optional models
 
-jid=$(sbatch --parsable --array=0-24 slurm/run_models.sbatch)    # 5 models x 5 prompts
+jid=$(sbatch --parsable --array=0-14 slurm/run_models.sbatch)    # 3 models x 5 prompts
 sbatch --dependency=afterany:$jid slurm/report_models.sh
 squeue --me;  tail -f logs/models_<jobid>_<task>.out
 ```
 
-Tasks 0–4 run `bn767-random`, 5–9 `direct-random`, 10–14 `cola-dlm`, 15–19 `pixart-alpha` and
-20–24 `plaid`. Each
+Tasks 0–4 run `bn767-random`, 5–9 `direct-random` and 10–14 `cola-dlm`. The optional models run
+on request, for example `MODELS="pixart-alpha plaid" sbatch --array=0-9 slurm/run_models.sbatch`. Each
 task runs every layer of one prompt. To run one model only, use for example
 `MODELS=pixart-alpha sbatch --array=0-4 slurm/run_models.sbatch`. To change the size, set
 `N_PROMPTS`, `N_SWAPS`, `N_POSITIONS`, `LAYERS` or `STARTS`.
@@ -259,6 +270,7 @@ look at one model while the jobs run.
 
 Pinned versions:
 - Cola DLM code 7d1daee, weights c1eafdd;
+- LangFlow d5d395d (tokenizer bert-base-uncased 86b5e09);
 - PixArt-α snapshot 50f7021;
 - Plaid code e7d5cf8, weights from release v1.0.0.
 

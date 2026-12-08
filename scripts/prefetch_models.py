@@ -7,10 +7,12 @@ offline. Needs internet: run it on the front-end (slurm/setup.sh calls it).
                        PixArt-α        HF PixArt-alpha/PixArt-XL-2-512x512   ~21.5 GB -> $HF_HOME
                                        (transformer + T5-XXL fp32; the fp16 copies are skipped)
                        Plaid 1B        GitHub release v1.0.0                 ~4.7 GB  -> .cache/plaid
+                       LangFlow        HF Continuous-Rivals-Discrete/langflow-lm1b + bert-base-uncased
+                                                                             ~0.5 GB  -> $HF_HOME
   (the ELF models come from scripts/prefetch.py)
 
-    python scripts/prefetch_models.py                      # all
-    python scripts/prefetch_models.py --models cola-dlm plaid
+    python scripts/prefetch_models.py                      # the default run's model: cola-dlm
+    python scripts/prefetch_models.py --models cola-dlm langflow pixart-alpha plaid
 """
 
 import argparse
@@ -67,8 +69,8 @@ def plaid():
         subprocess.run(["curl", "-sSL", "--retry", "5", "-C", "-", "-o", str(part), url], check=True)
         parts.append(str(part))
     subprocess.run(f"cat {' '.join(parts)} | tar xzf - -C {PLAID_WEIGHTS}", shell=True, check=True)
-    for found in PLAID_WEIGHTS.rglob("*.pt"):                   # flatten a top-level folder, if any
-        if found.parent != PLAID_WEIGHTS:
+    for found in PLAID_WEIGHTS.rglob("*.pt"):                   # the archive holds plaid1b_weights/*.pt
+        if found.parent != PLAID_WEIGHTS and not found.name.startswith("._"):   # skip macOS metadata
             found.replace(PLAID_WEIGHTS / found.name)
     missing = [n for n in names if not (PLAID_WEIGHTS / n).exists()]
     if missing:
@@ -78,12 +80,21 @@ def plaid():
     print("Plaid 1B:", PLAID_WEIGHTS)
 
 
-STEPS = {"cola-dlm": cola, "pixart-alpha": pixart, "plaid": plaid}
+def langflow():
+    from huggingface_hub import snapshot_download
+    from cps.langflow import LANGFLOW_REPO, LANGFLOW_REVISION, TOKENIZER
+    print("LangFlow:", snapshot_download(LANGFLOW_REPO, revision=LANGFLOW_REVISION))
+    print("tokenizer:", snapshot_download(TOKENIZER[0], revision=TOKENIZER[1], allow_patterns=[
+        "config.json", "tokenizer.json", "tokenizer_config.json", "vocab.txt"]))
+
+
+STEPS = {"cola-dlm": cola, "langflow": langflow, "pixart-alpha": pixart, "plaid": plaid}
+DEFAULT = ["cola-dlm"]
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--models", nargs="+", default=list(STEPS), choices=list(STEPS))
+    ap.add_argument("--models", nargs="+", default=DEFAULT, choices=list(STEPS))
     args = ap.parse_args()
     for m in args.models:
         STEPS[m]()

@@ -2,15 +2,17 @@
 # Multi-model cross-prompt noise search (scripts/run_models.py) on AAU AI-LAB / AI Cloud.
 # From the repository root, after slurm/setup.sh:
 #
-#   jid=$(sbatch --parsable --array=0-24 slurm/run_models.sbatch)     # 5 models x 5 prompts
+#   jid=$(sbatch --parsable --array=0-14 slurm/run_models.sbatch)     # 3 models x 5 prompts
 #   sbatch --dependency=afterany:$jid slurm/report_models.sh
 #
 # Task i -> model MODELS[i / N_PROMPTS], prompt i % N_PROMPTS; each task runs every layer of its
 # prompt (10 swaps + the control q = p, 1 + STARTS starts, whitened Levenberg-Marquardt,
-# local-minimum check). MODELS defaults to "bn767-random direct-random cola-dlm pixart-alpha plaid":
+# local-minimum check). MODELS defaults to "bn767-random direct-random cola-dlm":
 #   tasks  0-4  = bn767-random (ELF-B random, bottleneck 767)   5-9 = direct-random (no bottleneck)
-#   tasks 10-14 = cola-dlm (Cola DLM)                         15-19 = pixart-alpha (PixArt-α XL-2 512)
-#   tasks 20-24 = plaid (Plaid 1B)
+#   tasks 10-14 = cola-dlm (Cola DLM)
+# Optional models (fetch them first, see slurm/setup.sh):
+#   MODELS="pixart-alpha plaid" sbatch --array=0-9 slurm/run_models.sbatch
+#   MODELS=langflow sbatch --array=0-4 slurm/run_models.sbatch   (search not converging yet: README)
 # One model only:  MODELS=pixart-alpha sbatch --array=0-4 slurm/run_models.sbatch
 #
 # Overridable from the environment:
@@ -33,7 +35,7 @@
 # V100 nodes (compute capability 7.0) are too old for the container's PyTorch.
 #SBATCH --exclude=nv-ai-02,nv-ai-03
 #SBATCH --cpus-per-task=4
-# PixArt-α loads the T5-XXL encoder (19 GB in float32) before moving it to the GPU.
+# PixArt-α (optional) loads the T5-XXL encoder (19 GB in float32) before moving it to the GPU.
 #SBATCH --mem=64G
 #SBATCH --time=12:00:00
 #SBATCH --signal=B:USR1@600
@@ -42,7 +44,7 @@ set -uo pipefail
 source "${SLURM_SUBMIT_DIR:?submit with sbatch from the repository root}/slurm/common.sh"
 
 OUT=${OUT:-results/models}
-read -r -a ALL_MODELS <<< "${MODELS:-bn767-random direct-random cola-dlm pixart-alpha plaid}"
+read -r -a ALL_MODELS <<< "${MODELS:-bn767-random direct-random cola-dlm}"
 N_PROMPTS=${N_PROMPTS:-5} N_SWAPS=${N_SWAPS:-10} N_POSITIONS=${N_POSITIONS:-5}
 LAYERS=${LAYERS:-all}
 STARTS=${STARTS:-3}

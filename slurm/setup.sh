@@ -10,9 +10,10 @@
 # 2. pip install the remaining packages
 # 3. official ELF PyTorch code at the pinned commit -> .deps/elf-pytorch
 # 4. pinned T5-small + T5-base, the ELF-B De-En checkpoint, WMT14 De-En validation -> $HF_HOME
-# 5. multi-model experiment (scripts/run_models.py): Cola DLM and Plaid code (pinned, .deps/),
-#    Cola DLM (~9.3 GB) and PixArt-α (~21.5 GB) -> $HF_HOME, Plaid 1B (~4.7 GB) -> .cache/plaid.
-#    Skip with MODELS_PREFETCH=0; or choose: MODELS_PREFETCH="cola-dlm plaid"
+# 5. multi-model experiment (scripts/run_models.py): Cola DLM code (pinned, .deps/) and weights
+#    (~9.3 GB) -> $HF_HOME. Skip with MODELS_PREFETCH=0; add the optional models with
+#    MODELS_PREFETCH="cola-dlm langflow pixart-alpha plaid" (LangFlow ~0.5 GB, PixArt ~21.5 GB,
+#    Plaid ~4.7 GB).
 # 6. unit tests (CPU) + GPU check
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
@@ -34,9 +35,9 @@ if [ ! -d .deps/elf-pytorch ]; then
   in_container python scripts/prepare_elf.py || python3 scripts/prepare_elf.py
 fi
 in_container python scripts/prefetch.py
-case "${MODELS_PREFETCH:-all}" in
+case "${MODELS_PREFETCH:-default}" in
   0) ;;
-  all) in_container python scripts/prefetch_models.py ;;
+  default) in_container python scripts/prefetch_models.py ;;
   *) in_container python scripts/prefetch_models.py --models $MODELS_PREFETCH ;;
 esac
 
