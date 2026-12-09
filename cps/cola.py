@@ -103,8 +103,17 @@ class ColaObserver:
         return len(self.dit.blocks)
 
     def double(self) -> "ColaObserver":
-        """A float64 copy of the DiT (no VAE: prompt latents are passed in)."""
-        return ColaObserver(copy.deepcopy(self.dit).double(), None, self.tokenizer)
+        """A float64 copy of the DiT on the CPU (no VAE: prompt latents are passed in). On the GPU
+        it would need 2x the float32 model (14.6 GB for all 24 blocks): too much for a 24 GB card.
+        hidden() moves its inputs to the CPU and its result back."""
+        return ColaObserver(copy.deepcopy(self.dit).to("cpu", torch.float64), None, self.tokenizer)
+
+    def release_encoder(self):
+        """Move the VAE off the GPU once every prompt is encoded (scripts/run_models.py)."""
+        if self.vae is not None:
+            self.vae.to("cpu")
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     def tokenize(self, text: str) -> torch.Tensor:
         return torch.tensor(self.tokenizer.encode(text).ids, dtype=torch.long)
@@ -155,6 +164,8 @@ class ColaObserver:
         """H^layer of the first generated block: C (B, P, 16) prompt latents, k = v (B, 16, 16)."""
         if layer > self.depth:
             raise ValueError(f"layer {layer} > {self.depth} loaded blocks")
+        if k.device != self.device:                                     # the float64 copy lives on the CPU
+            return self.hidden_from_code(C.to(self.device), k.to(self.device), layer).to(k.device)
         x = self.dit.txt_in.proj(k)                                     # (B, J, 2048)
         if layer == 0:
             return x
