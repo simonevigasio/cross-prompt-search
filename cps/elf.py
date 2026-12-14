@@ -25,6 +25,11 @@ The sequence is [prompt (P rows) | generated (J rows)], n = P + J = max_length.
 H^l(theta, u) = generated rows (J x 768) of the output of block l, l = 1..12.
 H^0 = generated rows of the input of block 1 (output of ``text_proj``); it does not
 depend on the prompt and serves as a control.
+
+With rows="all", H^l = [prompt rows (P) ; generated rows (J)], (P + J) x 768: every language
+row of the sequence, without the 12 prefix tokens (time, self-cond CFG, mode). Attention is
+bidirectional, so for l >= 1 the prompt rows also depend on the noise; at l = 0 they are
+text_proj(self_cond_proj([C(p); C(p)])) and do not.
 """
 
 from dataclasses import dataclass
@@ -61,10 +66,19 @@ VARIANTS = {
 DEEN_CHECKPOINT = dict(repo="embedded-language-flows/ELF-B-de-en-torch",
                        revision="93ce98315a2dec985cdefb8d8e62ab618e896ec4", filename="checkpoint_880600")
 DEEN_MAX_LENGTH = 128
+# Trained ELF-B for XSum summarization (PyTorch release, pinned). Its config.yml: the same ELF-B
+# (T5-small, bottleneck 128, 4+4+4 prefix tokens, latent_std 0.2, noise scale 2.0), but
+# max_length 1088 and max_input_length 1024. RoPE is sized by max_length, so it must be 1088.
+XSUM_CHECKPOINT = dict(repo="embedded-language-flows/ELF-B-xsum-torch",
+                       revision="aca4abd1c7ff5f841f0e2a3ec8a18b0a927927f1", filename="checkpoint_39800")
+XSUM_MAX_LENGTH = 1088
+CHECKPOINTS = {"deen": (DEEN_CHECKPOINT, DEEN_MAX_LENGTH), "xsum": (XSUM_CHECKPOINT, XSUM_MAX_LENGTH)}
+ROWS = ("generated", "all")
 
-# Models of the many-prompt experiment (scripts/run_many.py). All use n = 128.
+# Models of the many-prompt experiment (scripts/run_many.py). All use n = 128, except xsum (1088).
 MODELS = {
     "deen": dict(variant="bottleneck", weights="deen", seed=0),           # trained De-En checkpoint
+    "xsum": dict(variant="bottleneck", weights="xsum", seed=0),           # trained XSum checkpoint, n = 1088
     # The De-En architecture itself, random (identical network to "deen", untrained)
     "elfb-random": dict(variant="bottleneck", weights=None, seed=0),
     "bn767-random": dict(variant="bn767", weights=None, seed=0),          # T5-base, bottleneck 767
@@ -152,8 +166,9 @@ class Observer:
         x_pred = torch.cat([C, torch.zeros_like(v)], dim=1)
         return torch.cat([z, x_pred], dim=-1)
 
-    def hidden(self, C: torch.Tensor, v: torch.Tensor, layer: int) -> torch.Tensor:
-        """H^layer: generated rows of block ``layer``'s output, (B, J, 768).
+    def hidden(self, C: torch.Tensor, v: torch.Tensor, layer: int, rows: str = "generated") -> torch.Tensor:
+        """H^layer: generated rows of block ``layer``'s output, (B, J, 768); with rows="all",
+        prompt and generated rows, (B, P + J, 768).
 
         Same computation as ELF.forward (modules/model.py) with decoder_step_active=None,
         stopped after block ``layer`` (blocks after it cannot change it). Checked against
@@ -162,7 +177,7 @@ class Observer:
         if x.shape[1] != self.max_length:
             raise ValueError(f"P + J = {x.shape[1]} must equal max_length = {self.max_length}")
         x = self.elf.text_proj(self.elf.self_cond_proj(x))
-        return self.from_lang_rows(x, C.shape[1], layer)
+        return self.from_lang_rows(x, C.shape[1], layer, rows)
 
     # ---- noise code: H^l depends on v only through k = sigma * v @ G ----------------
     #
@@ -209,19 +224,23 @@ class Observer:
             return tp.proj2(k + tp.proj1(b_sc))
         return k + tp(b_sc)
 
-    def hidden_from_code(self, C: torch.Tensor, k: torch.Tensor, layer: int) -> torch.Tensor:
+    def hidden_from_code(self, C: torch.Tensor, k: torch.Tensor, layer: int, rows: str = "generated") -> torch.Tensor:
         """H^layer with the generated rows given by their noise code k: (B, J, d_k)."""
         if C.shape[1] + k.shape[1] != self.max_length:
             raise ValueError("P + J must equal max_length")
         prompt = self.elf.text_proj(self.elf.self_cond_proj(torch.cat([C, C], dim=-1)))
         x = torch.cat([prompt.expand(k.shape[0], -1, -1), self.gen_rows_from_code(k)], dim=1)
-        return self.from_lang_rows(x, C.shape[1], layer)
+        return self.from_lang_rows(x, C.shape[1], layer, rows)
 
-    def from_lang_rows(self, x: torch.Tensor, P: int, layer: int) -> torch.Tensor:
-        """Block-1 input language rows x (B, n, 768) -> generated rows after block ``layer``."""
+    def from_lang_rows(self, x: torch.Tensor, P: int, layer: int, rows: str = "generated") -> torch.Tensor:
+        """Block-1 input language rows x (B, n, 768) -> generated rows (rows="generated") or
+        prompt + generated rows (rows="all") after block ``layer``; never the prefix tokens."""
+        if rows not in ROWS:
+            raise ValueError(f"rows must be one of {ROWS}, not {rows!r}")
+        first = P if rows == "generated" else 0
         elf, B = self.elf, x.shape[0]
         if layer == 0:
-            return x[:, P:]
+            return x[:, first:]
         t = torch.zeros(B, dtype=x.dtype, device=x.device)
         w = torch.ones(B, dtype=x.dtype, device=x.device)
         mode = elf.mode_tokens.expand(B, -1, -1) * 0.0          # gated off while sampling
@@ -229,7 +248,7 @@ class Observer:
         x = torch.cat([prefix, mode, x], dim=1)
         for block in elf.blocks[:layer]:
             x = block(x, rope_fn=elf.feat_rope, attention_mask=None, deterministic=True)
-        return x[:, self.n_prefix + P:]
+        return x[:, self.n_prefix + first:]
 
 
 def load_observer(variant: str, max_length: int, seed: int, device="cpu") -> Observer:
@@ -239,30 +258,36 @@ def load_observer(variant: str, max_length: int, seed: int, device="cpu") -> Obs
     return Observer(elf=elf, encoder=enc, tokenizer=tok, max_length=max_length)
 
 
-def load_deen_weights(elf: nn.Module) -> dict:
-    """Load the EMA weights of the De-En checkpoint into ``elf`` (strict: every parameter
-    name and shape must match). Returns provenance information."""
+def load_checkpoint_weights(elf: nn.Module, ckpt: dict) -> dict:
+    """Load the EMA weights of a released checkpoint (DEEN_CHECKPOINT, XSUM_CHECKPOINT) into
+    ``elf`` (strict: every parameter name and shape must match). Returns provenance information."""
     from huggingface_hub import hf_hub_download
 
-    path = hf_hub_download(DEEN_CHECKPOINT["repo"], DEEN_CHECKPOINT["filename"],
-                           revision=DEEN_CHECKPOINT["revision"], local_files_only=True)
+    path = hf_hub_download(ckpt["repo"], ckpt["filename"], revision=ckpt["revision"], local_files_only=True)
     payload = torch.load(path, map_location="cpu", weights_only=True)
     key = "ema_params1" if payload.get("ema_params1") is not None else "params"
     device = elf.self_cond_proj.weight.device
     elf.load_state_dict({k: v.to(device) for k, v in payload[key].items()}, strict=True)
-    info = {**DEEN_CHECKPOINT, "weights_key": key, "step": int(payload.get("step") or -1)}
+    info = {**ckpt, "weights_key": key, "step": int(payload.get("step") or -1)}
     del payload
     return info
 
 
-def load_model(name: str, device="cpu", max_length: int = DEEN_MAX_LENGTH) -> tuple[Observer, dict]:
-    """A model of MODELS as an Observer, plus a provenance record."""
+def load_deen_weights(elf: nn.Module) -> dict:
+    return load_checkpoint_weights(elf, DEEN_CHECKPOINT)
+
+
+def load_model(name: str, device="cpu", max_length: int | None = None) -> tuple[Observer, dict]:
+    """A model of MODELS as an Observer, plus a provenance record. max_length defaults to the
+    checkpoint's (128 for De-En, 1088 for XSum) and to 128 for the random models."""
     spec = MODELS[name]
+    ckpt, ckpt_len = CHECKPOINTS.get(spec["weights"], (None, DEEN_MAX_LENGTH))
+    max_length = ckpt_len if max_length is None else max_length
+    if ckpt is not None and max_length != ckpt_len:
+        raise ValueError(f"the {spec['weights']} checkpoint was trained with max_length {ckpt_len}")
     obs = load_observer(spec["variant"], max_length, seed=spec["seed"], device=device)
     info = {"model": name, **spec, "max_length": max_length, "encoder": VARIANTS[spec["variant"]]["encoder"]}
-    if spec["weights"] == "deen":
-        if max_length != DEEN_MAX_LENGTH:
-            raise ValueError("the De-En checkpoint was trained with max_length 128")
-        info["checkpoint"] = load_deen_weights(obs.elf)
+    if ckpt is not None:
+        info["checkpoint"] = load_checkpoint_weights(obs.elf, ckpt)
         obs.elf.eval().requires_grad_(False)
     return obs, info

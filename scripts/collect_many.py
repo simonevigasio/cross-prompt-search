@@ -7,6 +7,8 @@
 
 Relative values are divided by RMS(H_p^l) of that prompt and layer.
 "Collision": r_best / RMS < COLLISION (float32 floor ~ 1e-7, with margin).
+Runs with rows="all" also get the residual split r^2 = r_prompt^2 + r_gen^2 (of the recovered v,
+float32), each relative to the same RMS.
 """
 
 import argparse
@@ -78,6 +80,9 @@ def main():
                         "stationarity": r["checks"]["stationarity"][i].item(),
                         "hess_min_rel": r["checks"]["hess_min_rel"][i].item(),
                         "seconds_layer": r["seconds"],
+                        "rows": r.get("rows", "generated"),
+                        "r_prompt_rel": r["verified_prompt"][i].item() / rms if "verified_prompt" in r else float("nan"),
+                        "r_gen_rel": r["verified_gen"][i].item() / rms if "verified_gen" in r else float("nan"),
                     })
     if not rows:
         raise SystemExit(f"no results under {args.out}")
@@ -106,6 +111,9 @@ def main():
             rec["control_max"] = max(r["r_best_rel"] for r in ct)
             rec["verified64_median"] = q([r["r_verified64_rel"] for r in sw], .5)
             rec["verified32_median"] = q([r["r_verified32_rel"] for r in sw], .5)
+            rec["rows"] = R[0]["rows"]
+            rec["prompt_part_median"] = q([r["r_prompt_rel"] for r in sw], .5)
+            rec["gen_part_median"] = q([r["r_gen_rel"] for r in sw], .5)
             rec["v_rms_median"] = q([r["v_rms"] for r in sw], .5)
             rec["stationary_frac"] = sum(r["stationarity"] < STATIONARY for r in sw) / len(sw)
             rec["neg_curvature_frac"] = sum(r["hess_min_rel"] < NEG_CURV for r in sw) / len(sw)

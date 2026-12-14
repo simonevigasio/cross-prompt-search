@@ -13,6 +13,7 @@ Models:
   direct-random  ELF-B random, T5-base, no bottleneck                    prompt in context
   elfb-random    ELF-B random, T5-small, bottleneck 128                  prompt in context
   deen           ELF-B De-En checkpoint (trained)                        prompt in context
+  xsum           ELF-B XSum checkpoint (trained), n = 1088               prompt in context (XSum documents)
   cola-dlm       Cola DLM (trained; cps/cola.py)                         prompt in context, QK-norm
   pixart-alpha   PixArt-α XL-2 512 (trained; cps/pixart.py)              cross-attention
   plaid          Plaid 1B (trained; cps/plaid.py)                        prompt in context (not upstream's sampler)
@@ -63,6 +64,11 @@ def _elf_prompts(obs, n):
     return [(pr.text, pr.ids) for pr in select_prompts(n, 6, 64, seed=0)]
 
 
+def _xsum_prompts(obs, n):
+    from cps.data import XSUM_MAX_LEN, XSUM_MIN_LEN, load_xsum_rows, select_prompts
+    return [(pr.text, pr.ids) for pr in select_prompts(n, XSUM_MIN_LEN, XSUM_MAX_LEN, seed=0, rows=load_xsum_rows())]
+
+
 def _elf_swaps(obs, ids, n_swaps, n_positions, seed):
     from cps.data import make_swaps
     from cps.elf import load_t5
@@ -72,9 +78,9 @@ def _elf_swaps(obs, ids, n_swaps, n_positions, seed):
     return make_swaps(ids, _T5_SMALL_EMB["emb"], n_swaps, n_positions, seed=seed)
 
 
-def _elf(name):
-    return Backend(name, 12, _elf_load(name), _elf_prompts, _elf_swaps,
-                   lambda obs, i: obs.tokenizer.convert_ids_to_tokens(int(i)))
+def _elf(name, prompts=_elf_prompts, **kw):
+    return Backend(name, 12, _elf_load(name), prompts, _elf_swaps,
+                   lambda obs, i: obs.tokenizer.convert_ids_to_tokens(int(i)), **kw)
 
 
 # ---- Cola DLM (cps/cola.py) ----------------------------------------------------------------
@@ -164,6 +170,8 @@ def _langflow_swaps(obs, ids, n_swaps, n_positions, seed):
 
 BACKENDS = {
     **{n: _elf(n) for n in ("bn767-random", "direct-random", "elfb-random", "deen")},
+    # n = 1088 rows instead of 128: about 8x the activations per problem, and attention 70x.
+    "xsum": _elf("xsum", _xsum_prompts, chunk=4, check_chunk=2),
     "cola-dlm": Backend("cola-dlm", 24, _cola_load, _cola_prompts, _cola_swaps,
                         lambda obs, i: obs.tokenizer.id_to_token(int(i))),
     "pixart-alpha": Backend("pixart-alpha", 28, _pixart_load, _pixart_prompts, _pixart_swaps,

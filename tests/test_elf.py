@@ -11,10 +11,12 @@ def obs(request):
     return load_observer(request.param, MAX_LEN, seed=0)
 
 
-def official_hidden(obs, C, v):
-    """Generated rows after every block, read with hooks from the unmodified ELF.forward,
-    called exactly as sampling_utils._forward_sample_self_cond does at t = 0."""
-    elf, P = obs.elf, C.shape[1]
+def official_hidden(obs, C, v, rows="generated"):
+    """Generated rows (or, rows="all", prompt + generated rows) after every block, read with
+    hooks from the unmodified ELF.forward, called exactly as
+    sampling_utils._forward_sample_self_cond does at t = 0."""
+    elf = obs.elf
+    P = C.shape[1] if rows == "generated" else 0
     got = {}
     hooks = [elf.text_proj.register_forward_hook(lambda m, i, o: got.__setitem__(0, o[:, P:]))]
     for l, block in enumerate(elf.blocks, start=1):
@@ -41,6 +43,23 @@ def test_matches_official_forward(obs):
     assert sorted(ref) == list(range(obs.depth + 1))
     for l in range(obs.depth + 1):
         assert torch.equal(obs.hidden(C, v, l), ref[l]), l
+
+
+def test_all_rows_match_official_forward(obs):
+    """rows="all": prompt + generated rows, without the 12 prefix tokens."""
+    ids = obs.tokenizer("A short test prompt.", return_tensors="pt").input_ids[0]
+    C = obs.encode(ids)[None].repeat(2, 1, 1)
+    P = C.shape[1]
+    v = torch.randn(2, MAX_LEN - P, obs.d_e, generator=torch.Generator().manual_seed(1))
+    ref = official_hidden(obs, C, v, rows="all")
+    for l in range(obs.depth + 1):
+        H = obs.hidden(C, v, l, rows="all")
+        assert H.shape == (2, MAX_LEN, 768) and torch.equal(H, ref[l]), l
+        assert torch.equal(H[:, P:], obs.hidden(C, v, l)), l
+    # prompt rows: independent of the noise at layer 0 only (bidirectional attention)
+    w = torch.randn_like(v)
+    assert torch.equal(obs.hidden(C, v, 0, rows="all")[:, :P], obs.hidden(C, w, 0, rows="all")[:, :P])
+    assert not torch.allclose(obs.hidden(C, v, 1, rows="all")[:, :P], obs.hidden(C, w, 1, rows="all")[:, :P])
 
 
 def test_variant_shapes(obs):
@@ -73,9 +92,10 @@ def test_code_parametrization(obs):
     tp = obs.elf.text_proj
     assert k.shape[-1] == (tp.proj1.out_features if hasattr(tp, "proj1") else 768)
     for l in [0, 1, 6, 12]:
-        a, b = obs.hidden(C, v, l), obs.hidden_from_code(C, k, l)
-        err = ((a - b).norm() / a.norm()).item()
-        assert err < 1e-5, (l, err)
+        for rows in ("generated", "all"):
+            a, b = obs.hidden(C, v, l, rows), obs.hidden_from_code(C, k, l, rows)
+            err = ((a - b).norm() / a.norm()).item()
+            assert err < 1e-5, (l, rows, err)
 
 
 def test_deen_checkpoint_loads():
@@ -91,3 +111,18 @@ def test_deen_checkpoint_loads():
     ids = obs.tokenizer("Ein kurzer Satz.", return_tensors="pt").input_ids[0]
     H = obs.hidden(obs.encode(ids)[None], torch.randn(1, 128 - len(ids), 512), 12)
     assert H.shape == (1, 128 - len(ids), 768) and torch.isfinite(H).all()
+
+
+def test_xsum_checkpoint_loads():
+    """The XSum EMA weights load strictly into ELF-B with n = 1088 (skipped if not downloaded)."""
+    from cps.elf import load_model
+    try:
+        obs, info = load_model("xsum")
+    except (FileNotFoundError, OSError) as e:
+        pytest.skip(f"XSum checkpoint not in the HF cache: {e}")
+    assert info["checkpoint"]["weights_key"] == "ema_params1" and obs.max_length == 1088
+    deen, _ = load_model("deen")
+    assert not torch.equal(obs.elf.blocks[0].attn.qkv.weight, deen.elf.blocks[0].attn.qkv.weight)
+    ids = obs.tokenizer("A short document.", return_tensors="pt").input_ids[0]
+    H = obs.hidden(obs.encode(ids)[None], torch.randn(1, 1088 - len(ids), 512), 2, rows="all")
+    assert H.shape == (1, 1088, 768) and torch.isfinite(H).all()

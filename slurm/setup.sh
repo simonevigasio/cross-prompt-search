@@ -9,7 +9,8 @@
 # 1. venv on top of the AAU PyTorch container (torch/CUDA come from the container)
 # 2. pip install the remaining packages
 # 3. official ELF PyTorch code at the pinned commit -> .deps/elf-pytorch
-# 4. pinned T5-small + T5-base, the ELF-B De-En checkpoint, WMT14 De-En validation -> $HF_HOME
+# 4. pinned T5-small + T5-base, the ELF-B De-En and XSum checkpoints, WMT14 De-En and XSum
+#    validation -> $HF_HOME
 # 5. multi-model experiment (scripts/run_models.py): Cola DLM code (pinned, .deps/) and weights
 #    (~9.3 GB) -> $HF_HOME. Skip with MODELS_PREFETCH=0; add the optional models with
 #    MODELS_PREFETCH="cola-dlm langflow pixart-alpha plaid" (LangFlow ~0.5 GB, PixArt ~21.5 GB,

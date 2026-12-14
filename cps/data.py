@@ -7,6 +7,11 @@ embedded-language-flows/wmt14_de-en_validation_t5, ending with </s>). We pick
 [min_len, max_len]; max_len = 64 = max_input_length of the De-En model, so with
 n = max_length = 128 every prompt leaves J = 128 - P >= 64 generated rows.
 
+XSum prompts (model `xsum`, n = 1088): documents of the XSum validation set as ELF's XSum
+model receives them (`condition_input_ids` of embedded-language-flows/xsum_validation_t5,
+ending with </s>), with lengths spread over [64, 1024] (1024 = max_input_length, so
+J = 1088 - P >= 64). Documents longer than 1024 tokens are never picked.
+
 Swaps: for each prompt, ``n_swaps`` prompts q that differ from p in exactly one token
 (never the final </s>). Positions are spread evenly over the prompt (at most
 ``n_positions``); the swaps are split evenly over the positions. At each position half
@@ -26,6 +31,10 @@ import torch
 WMT_DATASET = dict(repo="embedded-language-flows/wmt14_de-en_validation_t5",
                    revision="bcc92bda4b07c329354843724c9d9ea740f30685",
                    filename="data-00000-of-00001.arrow")
+XSUM_DATASET = dict(repo="embedded-language-flows/xsum_validation_t5",
+                    revision="b0b4f5de92434d308eceeb9e38fd3f8d7d2b6a9e",
+                    filename="data-00000-of-00001.arrow")
+XSUM_MIN_LEN, XSUM_MAX_LEN = 64, 1024
 VOCAB_LO, VOCAB_HI = 3, 32000          # ordinary tokens: [3, 32000)
 EOS_ID = 1
 
@@ -46,19 +55,24 @@ class Swap:
     rank: int
 
 
-def load_wmt_rows():
-    """All validation rows as dicts (read with pyarrow: no `datasets` version issues)."""
+def load_wmt_rows(dataset: dict = WMT_DATASET):
+    """All validation rows as dicts (read with pyarrow: no `datasets` version issues).
+    ``dataset``: WMT_DATASET (default) or XSUM_DATASET; both have the same columns."""
     import pyarrow as pa
     from huggingface_hub import hf_hub_download
 
-    path = hf_hub_download(WMT_DATASET["repo"], WMT_DATASET["filename"], repo_type="dataset",
-                           revision=WMT_DATASET["revision"], local_files_only=True)
+    path = hf_hub_download(dataset["repo"], dataset["filename"], repo_type="dataset",
+                           revision=dataset["revision"], local_files_only=True)
     with pa.memory_map(path) as src:
         try:
             table = pa.ipc.open_stream(src).read_all()
         except pa.ArrowInvalid:
             table = pa.ipc.open_file(src).read_all()
     return table.select(["index", "input", "condition_input_ids"]).to_pylist()
+
+
+def load_xsum_rows():
+    return load_wmt_rows(XSUM_DATASET)
 
 
 def select_prompts(n_prompts: int = 20, min_len: int = 6, max_len: int = 64, seed: int = 0,

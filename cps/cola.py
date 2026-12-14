@@ -13,6 +13,9 @@ generate_task_repaint_inference), conditional branch:
   H^l      the block's rows after DiT block l (layer 0 = the txt_in output). They attend to the
            prefix cache and to themselves. CFG mixes the outputs of two passes and does not
            change these hidden states.
+           With rows="all": [prefix rows (P) ; block rows (16)] after block l. The prefix rows
+           are those of the prefix pass at t = 0 (block-causal: they never see the generated
+           block), so they depend on the prompt only, never on the noise.
 
 The prompt enters only in context: adaLN depends only on t. The DiT uses pre-norm LayerNorm
 without affine weights, RoPE on 96 of 128 head channels, and QK-LayerNorm.
@@ -125,23 +128,34 @@ class ColaObserver:
         return ((lat - self.vae.shifting_factor) * self.vae.scaling_factor).to(self.dtype)
 
     @torch.no_grad()
-    def prefix_kv(self, C: torch.Tensor):
-        """Per-layer (K, V), each (P, heads, head_dim), of the prefix C (P, 16) at t = 0,
-        from the official forward with its KV cache. K is before RoPE, as cached upstream."""
+    def prefix_state(self, C: torch.Tensor):
+        """The prefix C (P, 16) at t = 0, by the official forward with its KV cache:
+        (kv, h) with kv[i] = (K, V) of block i+1, each (P, heads, head_dim), K before RoPE as
+        cached upstream, and h[l] = the prefix rows (P, 2048) after block l (h[0]: txt_in)."""
         key = (C.dtype, tuple(C.shape), C.detach().cpu().numpy().tobytes())
         hit = self._prefix.get(key)
         if hit is None:
             P = C.shape[0]
             shape = torch.tensor([[P]], device=C.device)
+            h = []
+            hooks = [self.dit.txt_in.register_forward_hook(lambda m, i, o: h.append(o[0]))]
+            hooks += [b.register_forward_hook(lambda m, i, o: h.append(o)) for b in self.dit.blocks]
             for b in self.dit.blocks:
                 b.set_kv_cache(True)
-            self.dit(txt=C.detach(), txt_shape=shape, txt_q_shape=shape,
-                     timestep=torch.zeros(P, device=C.device, dtype=C.dtype), update_kv=True, use_kv_cache=True)
-            hit = [(b.msa._k_cache[0], b.msa._v_cache[0]) for b in self.dit.blocks]
+            try:
+                self.dit(txt=C.detach(), txt_shape=shape, txt_q_shape=shape,
+                         timestep=torch.zeros(P, device=C.device, dtype=C.dtype), update_kv=True, use_kv_cache=True)
+            finally:
+                for x in hooks:
+                    x.remove()
+            hit = ([(b.msa._k_cache[0], b.msa._v_cache[0]) for b in self.dit.blocks], h)
             for b in self.dit.blocks:
                 b.set_kv_cache(False)
             self._prefix[key] = hit
         return hit
+
+    def prefix_kv(self, C: torch.Tensor):
+        return self.prefix_state(C)[0]
 
     def code_matrix(self, dtype=None) -> torch.Tensor:
         return torch.eye(self.d_e, device=self.device, dtype=dtype or self.dtype)
@@ -152,20 +166,27 @@ class ColaObserver:
         A, s, _ = torch.linalg.svd(W, full_matrices=False)
         return (torch.diag(1 / s) @ A.T).to(dtype), (A @ torch.diag(s)).to(dtype)
 
-    def hidden(self, C: torch.Tensor, v: torch.Tensor, layer: int) -> torch.Tensor:
-        return self.hidden_from_code(C, v, layer)
+    def hidden(self, C: torch.Tensor, v: torch.Tensor, layer: int, rows: str = "generated") -> torch.Tensor:
+        return self.hidden_from_code(C, v, layer, rows)
 
     def _rope(self, pos: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
         # rotary_embedding_torch: freqs = pos x inv_freq, each repeated twice (interleaved pairs).
         inv = self.dit.blocks[0].msa.rope.rope.freqs.to(like.dtype)
         return (pos.to(like.dtype)[:, None] * inv[None, :]).repeat_interleave(2, dim=-1)
 
-    def hidden_from_code(self, C: torch.Tensor, k: torch.Tensor, layer: int) -> torch.Tensor:
-        """H^layer of the first generated block: C (B, P, 16) prompt latents, k = v (B, 16, 16)."""
+    def hidden_from_code(self, C: torch.Tensor, k: torch.Tensor, layer: int, rows: str = "generated") -> torch.Tensor:
+        """H^layer of the first generated block: C (B, P, 16) prompt latents, k = v (B, 16, 16).
+        rows="all": the prefix rows of the same layer (B, P, 2048) come first."""
+        if rows not in ("generated", "all"):
+            raise ValueError(f"rows must be 'generated' or 'all', not {rows!r}")
         if layer > self.depth:
             raise ValueError(f"layer {layer} > {self.depth} loaded blocks")
         if k.device != self.device:                                     # the float64 copy lives on the CPU
-            return self.hidden_from_code(C.to(self.device), k.to(self.device), layer).to(k.device)
+            return self.hidden_from_code(C.to(self.device), k.to(self.device), layer, rows).to(k.device)
+        if rows == "all":
+            gen = self.hidden_from_code(C, k, layer)
+            pre = torch.stack([self.prefix_state(c)[1][layer] for c in C]).to(gen.dtype)
+            return torch.cat([pre.expand(gen.shape[0], -1, -1), gen], dim=1)
         x = self.dit.txt_in.proj(k)                                     # (B, J, 2048)
         if layer == 0:
             return x

@@ -15,11 +15,18 @@
 #   MODELS=langflow sbatch --array=0-4 slurm/run_models.sbatch   (search not converging yet: README)
 # One model only:  MODELS=pixart-alpha sbatch --array=0-4 slurm/run_models.sbatch
 #
+# Experiment 4: observe the prompt rows and the generated rows (ROWS=all), 5 models x 5 prompts:
+#   OUT=results/models-full ROWS=all MODELS="deen xsum elfb-random direct-random cola-dlm" \
+#     sbatch --array=0-24 slurm/run_models.sbatch
+#   tasks 0-4 deen, 5-9 xsum (n = 1088: the slow ones), 10-14 elfb-random, 15-19 direct-random,
+#   20-24 cola-dlm
+#
 # Overridable from the environment:
 #   OUT=results/models  MODELS="..."  N_PROMPTS=5  N_SWAPS=10  N_POSITIONS=5  LAYERS=all
 #   STARTS=3          random starts per q (plus the start v = u)
+#   ROWS=generated    observed rows: "generated", or "all" (prompt + generated; ELF and Cola only)
 #   CHUNK, CHECK_CHUNK  (q, start) problems per GPU batch and per local-minimum-check batch;
-#                     default per model (cps/models.py: ELF/Cola 32/16, Plaid 8/4, PixArt 4/2).
+#                     default per model (cps/models.py: ELF/Cola 32/16, xsum 4/2, Plaid 8/4, PixArt 4/2).
 #                     Lower them if the GPU runs out of memory.
 #   EXTRA="..."       more scripts/run_models.py options
 #
@@ -48,6 +55,7 @@ read -r -a ALL_MODELS <<< "${MODELS:-bn767-random direct-random cola-dlm}"
 N_PROMPTS=${N_PROMPTS:-5} N_SWAPS=${N_SWAPS:-10} N_POSITIONS=${N_POSITIONS:-5}
 LAYERS=${LAYERS:-all}
 STARTS=${STARTS:-3}
+ROWS=${ROWS:-generated}
 CHUNK_ARGS=()
 [ -n "${CHUNK:-}" ] && CHUNK_ARGS+=(--chunk "$CHUNK")
 [ -n "${CHECK_CHUNK:-}" ] && CHUNK_ARGS+=(--check-chunk "$CHECK_CHUNK")
@@ -63,7 +71,7 @@ export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1   # everything was downloaded by 
 restarts=$(scontrol show job "$SLURM_JOB_ID" | grep -o 'Restarts=[0-9]*' | cut -d= -f2)
 restarts=${restarts:-0}
 echo "=== $(date) job $SLURM_JOB_ID task $i on $(hostname), restart $restarts/$MAX_RESTARTS"
-echo "model=$MODEL prompt=$PROMPT/$N_PROMPTS layers=$LAYERS swaps=$N_SWAPS out=$OUT starts=1+$STARTS chunk=${CHUNK:-model default}"
+echo "model=$MODEL prompt=$PROMPT/$N_PROMPTS layers=$LAYERS swaps=$N_SWAPS out=$OUT starts=1+$STARTS rows=$ROWS chunk=${CHUNK:-model default}"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
 
 limit_handler() {
@@ -87,7 +95,7 @@ trap cancel_handler TERM
 srun "${CONTAINER_CMD[@]}" bash -c 'source "$0/bin/activate" && exec python "$@"' "$VENV" \
   scripts/run_models.py --out "$OUT" --model "$MODEL" --n-prompts "$N_PROMPTS" --prompts "$PROMPT" \
   --layers $LAYERS --n-swaps "$N_SWAPS" --n-positions "$N_POSITIONS" --device cuda \
-  --n-random-starts "$STARTS" ${CHUNK_ARGS[@]+"${CHUNK_ARGS[@]}"} $EXTRA &
+  --n-random-starts "$STARTS" --rows "$ROWS" ${CHUNK_ARGS[@]+"${CHUNK_ARGS[@]}"} $EXTRA &
 wait $!
 status=$?
 echo "=== $(date) finished with status $status"

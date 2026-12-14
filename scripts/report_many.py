@@ -14,10 +14,10 @@ import matplotlib.pyplot as plt   # noqa: E402
 # Reference categorical palette (light mode), fixed per entity, never by rank.
 BLUE, ORANGE, AQUA, YELLOW = "#257de0", "#f47230", "#00b894", "#f2a600"
 INK, INK2, GRID = "#191919", "#666666", "#e6e6e6"
-MODEL_ORDER = ["deen", "elfb-random", "bn767-random", "direct-random", "cola-dlm", "pixart-alpha", "plaid"]
-MODEL_COLOR = {"deen": BLUE, "elfb-random": ORANGE, "bn767-random": AQUA, "direct-random": YELLOW,
+MODEL_ORDER = ["deen", "xsum", "elfb-random", "bn767-random", "direct-random", "cola-dlm", "pixart-alpha", "plaid"]
+MODEL_COLOR = {"deen": BLUE, "xsum": "#0a4f9e", "elfb-random": ORANGE, "bn767-random": AQUA, "direct-random": YELLOW,
                "cola-dlm": "#8f5bd8", "pixart-alpha": "#d94f8a", "plaid": "#6b7a8f"}
-TITLES = {"deen": "De-En checkpoint (trained)", "elfb-random": "ELF-B random (T5-small, bottleneck 128)",
+TITLES = {"deen": "De-En checkpoint (trained)", "xsum": "XSum checkpoint (trained, n = 1088)", "elfb-random": "ELF-B random (T5-small, bottleneck 128)",
           "bn767-random": "ELF-B random (T5-base, bottleneck 767)",
           "direct-random": "ELF-B random (T5-base, no bottleneck)",
           "cola-dlm": "Cola DLM (trained; noise k = 16 per row, width 2048)",
@@ -129,17 +129,23 @@ def fig_kinds(summary, path):
 def table(summary):
     out = []
     for m in models_of(summary):
-        out += [f"### {TITLES.get(m, m)}", "",
-                "| layer | prompts | swaps | v=u (median) | best r swaps: median [10%, 90%] | collisions | "
+        split = any(r.get("rows") == "all" for r in summary["models"][m])   # prompt + generated rows
+        title = TITLES.get(m, m) + (" — prompt + generated rows" if split else "")
+        out += [f"### {title}", "",
+                "| layer | prompts | swaps | v=u (median) | best r swaps: median [10%, 90%] | "
+                + ("prompt part (median) | generated part (median) | " if split else "") +
+                "collisions | "
                 "control (median / max) | float64 recheck (median) | noise RMS (median) | stationary | "
                 "neg. curvature | local min (of non-colliding) |",
-                "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+                "|---:" * (14 if split else 12) + "|"]
         for r in summary["models"][m]:
             a = r["all"]
             lm = "–" if r["local_min_frac_of_nonzero"] is None else f"{100 * r['local_min_frac_of_nonzero']:.0f}%"
             out.append(
                 f"| {r['layer']} | {r['n_prompts']} | {r['n_swaps']} | {r['at_u_median']:.2e} | "
-                f"{a['median']:.2e} [{a['q10']:.1e}, {a['q90']:.1e}] | {100 * a['collision_frac']:.0f}% | "
+                f"{a['median']:.2e} [{a['q10']:.1e}, {a['q90']:.1e}] | "
+                + (f"{r['prompt_part_median']:.2e} | {r['gen_part_median']:.2e} | " if split else "") +
+                f"{100 * a['collision_frac']:.0f}% | "
                 f"{r['control_median']:.1e} / {r['control_max']:.1e} | {r['verified64_median']:.2e} | "
                 f"{r['v_rms_median']:.2f} | {100 * r['stationary_frac']:.0f}% | "
                 f"{100 * r['neg_curvature_frac']:.0f}% | {lm} |")

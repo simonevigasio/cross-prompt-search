@@ -287,3 +287,47 @@ PY=.venv-cola/bin/python RUNNER=scripts/run_models.py MODEL=cola-dlm PROMPTS="0 
   bash scripts/run_many_cpu.sh
 .venv/bin/python scripts/peek_many.py results/many-cpu cola-dlm --n-prompts 3
 ```
+
+# Experiment 4: prompt rows + generated rows (ELF De-En, ELF XSum, ELF random, ELF direct, Cola DLM)
+
+The search of experiment 3, with a larger observation: H^l holds **every prompt row and every
+generated row** after block l, (P + J) × d. ELF's 12 prefix tokens (time, self-cond CFG, mode) are
+not part of it. The residual is ‖H_p^l(u) − H_q^l(v)‖_F / √D with D = (P + J)·d, relative to the RMS
+of the same rows. For each q the residual of the recovered v is also split as
+r² = r_prompt² + r_gen², with both parts divided by the same √D.
+
+| model | weights | n | prompts |
+|---|---|---|---|
+| `deen` | ELF-B De-En, trained | 128 | WMT14 De-En validation, P from 6 to 64 |
+| `xsum` | [ELF-B XSum](https://huggingface.co/embedded-language-flows/ELF-B-xsum-torch) @ aca4abd, EMA, step 39,800 | 1088 | XSum validation documents, P = 64, 304, 544, 784, 1024 |
+| `elfb-random` | ELF-B random, T5-small, bottleneck 128 | 128 | as `deen` |
+| `direct-random` | ELF-B random, T5-base, no bottleneck | 128 | as `deen` |
+| `cola-dlm` | Cola DLM, trained | P + 16 | as in experiment 3 |
+
+What changes with the prompt rows:
+
+- **ELF.** Attention is bidirectional, so from layer 1 on the prompt rows depend on the noise
+  too. At layer 0 they are text_proj(self_cond_proj([C(q); C(q)])), fixed by q, so for q ≠ p the
+  residual is bounded away from 0 there. The noise still has J × k free numbers, but there are
+  now P × 768 more values to match. So even `direct-random` (k = d) has no reason to collide.
+- **Cola DLM.** The prefix runs block-causally at t = 0 and never sees the generated block. Its rows
+  depend on the prompt only, not on the noise. The prompt part of the residual is therefore the
+  constant ‖H_p^pre − H_q^pre‖, and the search over the generated rows is the same as in
+  experiment 3.
+
+`tests/test_elf.py` checks the ELF rows against the official forward. `tests/test_cola.py` checks
+the Cola rows against one official pass over [prefix; block], with the block-causal mask and a
+timestep per token.
+
+```bash
+git pull && bash slurm/setup.sh          # once: downloads the XSum checkpoint and validation set
+jid=$(OUT=results/models-full ROWS=all MODELS="deen xsum elfb-random direct-random cola-dlm" \
+      sbatch --parsable --array=0-24 slurm/run_models.sbatch)
+OUT=results/models-full sbatch --dependency=afterany:$jid slurm/report_models.sh
+```
+
+The tasks are numbered as follows: 0–4 `deen`, 5–9 `xsum`, 10–14 `elfb-random`, 15–19
+`direct-random` and 20–24 `cola-dlm`. With n = 1088, `xsum` is much slower and uses batches of 4
+problems (2 for the local-minimum check). Its long prompts may need several requeues. If the
+GPU runs out of memory, lower `CHUNK` and `CHECK_CHUNK`. `table.md` has two extra columns: the
+prompt part and the generated part of the residual.

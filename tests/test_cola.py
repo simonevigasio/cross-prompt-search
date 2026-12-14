@@ -75,3 +75,32 @@ def test_code_whitener(obs):
     R = M @ W
     assert torch.allclose(R @ R.T, torch.eye(R.shape[0], dtype=torch.float64), atol=1e-8)
     assert torch.allclose(M_inv @ M, torch.eye(M.shape[0], dtype=torch.float64), atol=1e-8)
+
+
+@torch.no_grad()
+def test_all_rows_match_one_official_pass(obs):
+    """rows="all" against one official forward over [prefix; block] with the block-causal mask
+    and per-token timesteps (0 on the prefix, T on the block): an independent path from the
+    KV-cached one. The prefix rows do not depend on the noise."""
+    ids = obs.tokenize(PROMPTS[0])
+    C = obs.encode(ids)
+    P, J = C.shape[0], obs.block_size
+    v = torch.randn(J, obs.d_e, generator=torch.Generator().manual_seed(0))
+    outs = []
+    hooks = [obs.dit.txt_in.register_forward_hook(lambda m, i, o: outs.append(o[0]))]
+    hooks += [b.register_forward_hook(lambda m, i, o: outs.append(o)) for b in obs.dit.blocks]
+    shape = torch.tensor([[P + J]])
+    try:
+        obs.dit(txt=torch.cat([C, v]), txt_shape=shape, txt_q_shape=shape,
+                timestep=torch.cat([torch.zeros(P), torch.full((J,), T_MAX)]))
+    finally:
+        for h in hooks:
+            h.remove()
+    w = torch.randn_like(v)
+    for layer in range(N_LAYERS + 1):
+        h = obs.hidden(C[None], v[None], layer, rows="all")[0]
+        assert h.shape == (P + J, obs.dit.config.txt_dim)
+        err = ((h - outs[layer]).norm() / outs[layer].norm()).item()
+        assert err < 1e-5, (layer, err)
+        assert torch.equal(h[:P], obs.hidden(C[None], w[None], layer, rows="all")[0, :P])
+        assert torch.equal(h[P:], obs.hidden(C[None], v[None], layer)[0])
